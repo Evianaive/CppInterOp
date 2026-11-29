@@ -13,6 +13,11 @@
 #include "clang/Config/config.h"
 #include "clang/Sema/Sema.h"
 
+// PCH generation support
+#include "DefinePrivateMemberPtr.h"
+#include "llvm/ExecutionEngine/Orc/RTDyldObjectLinkingLayer.h"
+#include "OrcIncrementalExecutor.h"
+
 #ifdef _MSC_VER
 #define dup _dup
 #define dup2 _dup2
@@ -35,6 +40,20 @@ static inline char* GetEnv(const char* Var_Name) {
 #define Print_Canonical_Types PrintCanonicalTypes
 #else
 #define Print_Canonical_Types PrintAsCanonical
+#endif
+
+// SuppressElaboration was removed in Clang 22
+#if CLANG_VERSION_MAJOR < 22
+#define SUPPPRESS_ELABORATION_AVAILABLE 1
+#else
+#define SUPPPRESS_ELABORATION_AVAILABLE 0
+#endif
+
+// getTagDeclType was removed in Clang 22
+#if CLANG_VERSION_MAJOR < 22
+#define GET_TAG_DECL_TYPE_AVAILABLE 1
+#else
+#define GET_TAG_DECL_TYPE_AVAILABLE 0
 #endif
 
 #if CLANG_VERSION_MAJOR < 21
@@ -64,6 +83,18 @@ static inline char* GetEnv(const char* Var_Name) {
 
 // std::regex breaks pytorch's jit: pytorch/pytorch#49460
 #include "llvm/Support/Regex.h"
+
+// PCH generation: Private accessor for RTDyldObjectLinkingLayer::GetMemoryManager
+struct RTDyldObjectLinkingLayerGetMemoryManagerAccess {
+  using Type = llvm::orc::RTDyldObjectLinkingLayer::GetMemoryManagerFunction llvm::orc::RTDyldObjectLinkingLayer::*;
+};
+template struct TStaticPtrInit<RTDyldObjectLinkingLayerGetMemoryManagerAccess, &llvm::orc::RTDyldObjectLinkingLayer::GetMemoryManager>;
+
+struct OrcIncrementalExecutorJitAccess {
+  using Type = std::unique_ptr<llvm::orc::LLJIT> clang::OrcIncrementalExecutor::*;
+};
+template struct TStaticPtrInit<OrcIncrementalExecutorJitAccess, &clang::OrcIncrementalExecutor::Jit>;
+
 
 #ifdef CPPINTEROP_USE_CLING
 
@@ -347,10 +378,23 @@ inline void maybeMangleDeclName(const clang::GlobalDecl& GD,
 
 // Clang 18 - Add new Interpreter methods: CodeComplete
 
+#if CLANG_VERSION_MAJOR < 22
 inline llvm::orc::LLJIT* getExecutionEngine(clang::Interpreter& I) {
   auto* engine = &llvm::cantFail(I.getExecutionEngine());
   return const_cast<llvm::orc::LLJIT*>(engine);
 }
+#else
+// LLVM/Clang 22+ returns IncrementalExecutor instead of LLJIT
+// We need to access the underlying LLJIT through a different mechanism
+inline llvm::orc::LLJIT* getExecutionEngine(clang::Interpreter& I) {
+  auto& IncrExec = llvm::cantFail(I.getExecutionEngine());
+  auto& TrueExec = reinterpret_cast<clang::OrcIncrementalExecutor&>(IncrExec);
+  // In LLVM 22+, we need to find another way to get LLJIT
+  // For now, return nullptr and handle it in the calling code
+  // This is a workaround - the actual fix requires API changes in LLVM
+  return (TrueExec.*(TPrivateAccessor<OrcIncrementalExecutorJitAccess>::MemberPtr)).get();
+}
+#endif
 
 inline llvm::Expected<llvm::JITTargetAddress>
 getSymbolAddress(clang::Interpreter& I, llvm::StringRef IRName) {

@@ -44,9 +44,13 @@ else()
     ${cling_clang_interp}
     clangAST
     clangBasic
+    clangCodeGen
+    clangDriver
     clangFrontend
+    clangFrontendTool
     clangLex
     clangSema
+    clangSerialization
     )
 endif()
 
@@ -104,11 +108,14 @@ if (LLVM_LINK_LLVM_DYLIB)
     )
 endif(LLVM_LINK_LLVM_DYLIB)
 
-add_llvm_library(clangCppInterOp
-  DISABLE_LLVM_LINK_LLVM_DYLIB
+add_llvm_library(clangCppInterOp SHARED
+  # DISABLE_LLVM_LINK_LLVM_DYLIB
   CppInterOp.cpp
   Dispatch.cpp
   CXCppInterOp.cpp
+  GenDllPDBTemplate.cpp
+  JITPDBMemoryManager.cpp
+  JITPDBFileBuilder.cpp
   ${DLM}
   LINK_LIBS
   ${link_libs}
@@ -158,7 +165,23 @@ if(EMSCRIPTEN)
   endif(CPPINTEROP_ENABLE_TESTING)
 endif(EMSCRIPTEN)
 
-target_compile_definitions(clangCppInterOp PUBLIC "_CINDEX_LIB_") # workaround for the use of `CINDEX_LINKAGE`
+target_compile_definitions(clangCppInterOp
+  PUBLIC "_CINDEX_LIB_"
+  PRIVATE "CPPINTEROP_EXPORTS"   # for dllexport
+  PRIVATE "CPPINTEROP_BUILDING_LIBRARY"  # for internal header includes
+) # workaround for the use of `CINDEX_LINKAGE`
+
+if(MSVC)
+  # RTTI/C++ symbols
+  set(ClangCppInterOp_exports ??_7type_info@@6B@
+    ?__type_info_root_node@@3U__type_info_node@@A
+    ?nothrow@std@@3Unothrow_t@1@B
+  )
+
+  # List to '/EXPORT:sym0 /EXPORT:sym1 /EXPORT:sym2 ...'
+  list(TRANSFORM ClangCppInterOp_exports PREPEND "LINKER:/EXPORT:")
+  set_property(TARGET clangCppInterOp APPEND PROPERTY LINK_OPTIONS ${ClangCppInterOp_exports})
+endif(MSVC)
 
 string(REPLACE ";" "\;" _VER CPPINTEROP_VERSION)
 set_source_files_properties(CppInterOp.cpp PROPERTIES COMPILE_DEFINITIONS

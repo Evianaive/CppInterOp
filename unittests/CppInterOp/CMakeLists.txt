@@ -112,3 +112,50 @@ add_dependencies(DynamicLibraryManagerTests TestSharedLib)
 #export_executable_symbols_for_plugins(TestSharedLib)
 add_subdirectory(TestSharedLib)
 
+add_executable(SemanticTokenExperiment EXCLUDE_FROM_ALL SemanticTokenExperiment.cpp)
+target_include_directories(SemanticTokenExperiment PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries(SemanticTokenExperiment PRIVATE clangCppInterOp)
+set_property(TARGET SemanticTokenExperiment PROPERTY RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+set_output_directory(SemanticTokenExperiment
+  BINARY_DIR ${CMAKE_CURRENT_BINARY_DIR}/${EXTRA_PATH_TEST_BINARIES}
+  LIBRARY_DIR ${CMAKE_CURRENT_BINARY_DIR}/${EXTRA_PATH_TEST_BINARIES}
+)
+
+# Separate JITPDB test target (does not depend on other CppInterOp tests)
+# This target compiles JITPDB sources directly since they are internal implementation
+if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/JITPDBTest.cpp")
+  add_executable(JITPDBTest EXCLUDE_FROM_ALL 
+    JITPDBTest.cpp
+    ${CMAKE_SOURCE_DIR}/lib/CppInterOp/JITPDBMemoryManager.cpp
+    ${CMAKE_SOURCE_DIR}/lib/CppInterOp/JITPDBFileBuilder.cpp
+  )
+  target_include_directories(JITPDBTest PUBLIC 
+    ${CMAKE_CURRENT_BINARY_DIR}
+    ${CMAKE_SOURCE_DIR}/lib
+    ${CMAKE_SOURCE_DIR}/lib/CppInterOp
+    ${GTEST_INCLUDE_DIR}
+    ${LLVM_INCLUDE_DIRS}
+    ${CLANG_INCLUDE_DIRS}
+  )
+  target_compile_definitions(JITPDBTest PRIVATE CPPINTEROP_BUILDING_LIBRARY)
+  # Link against gtest (not gtest_main) and provide our own main
+  # to avoid LLVMSupport link issues with llvm_gtest_main
+  target_link_libraries(JITPDBTest PRIVATE 
+    ${gtest_libs}
+    LLVMSupport
+    clangCppInterOp
+    clangAST
+    clangBasic
+    LLVMCore
+    LLVMExecutionEngine
+    LLVMObject
+    LLVMOption
+    LLVMTargetParser
+  )
+  set_property(TARGET JITPDBTest PROPERTY RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+  set_output_directory(JITPDBTest
+    BINARY_DIR ${CMAKE_CURRENT_BINARY_DIR}/${EXTRA_PATH_TEST_BINARIES}
+    LIBRARY_DIR ${CMAKE_CURRENT_BINARY_DIR}/${EXTRA_PATH_TEST_BINARIES}
+  )
+endif()
+

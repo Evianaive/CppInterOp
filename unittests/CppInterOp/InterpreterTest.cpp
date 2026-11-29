@@ -337,6 +337,68 @@ TYPED_TEST(CPPINTEROP_TEST_MODE, Interpreter_CodeCompletion) {
   EXPECT_EQ(2U, cnt); // float and foo
 }
 
+#ifndef ENABLE_DISPATCH_TESTS
+TYPED_TEST(CPPINTEROP_TEST_MODE, Interpreter_SemanticTokensDoNotLeakDraftSymbols) {
+#if CLANG_VERSION_MAJOR == 20 && defined(CPPINTEROP_USE_CLING) &&              \
+    defined(_WIN32)
+  GTEST_SKIP() << "Test fails with Cling on Windows";
+#endif
+  TestFixture::CreateInterpreter();
+  Cpp::Declare("int stable_value = 12;" DFLT_FALSE);
+
+  bool SawStableValue = false;
+  Cpp::GetSemanticTokensForCode(
+      [&](const Cpp::SemanticTokenInfo* Tokens, size_t Count) {
+        for (size_t I = 0; I < Count; ++I) {
+          if (Tokens[I].spelling &&
+              std::string(Tokens[I].spelling) == "stable_value")
+            SawStableValue = true;
+        }
+      },
+      "int draft_only_symbol = stable_value;", "draft-semantic.cc", 0U, 0U);
+  EXPECT_TRUE(SawStableValue);
+
+  std::vector<std::string> Suggestions;
+  Cpp::CodeComplete(Suggestions, "draft_", 1, 7);
+  EXPECT_EQ(std::find(Suggestions.begin(), Suggestions.end(),
+                      "draft_only_symbol"),
+            Suggestions.end());
+}
+
+TYPED_TEST(CPPINTEROP_TEST_MODE, Interpreter_SemanticTokensUseParentContext) {
+#if CLANG_VERSION_MAJOR == 20 && defined(CPPINTEROP_USE_CLING) &&              \
+    defined(_WIN32)
+  GTEST_SKIP() << "Test fails with Cling on Windows";
+#endif
+  TestFixture::CreateInterpreter();
+  Cpp::Declare(
+      "struct ParentType {}; int parent_fn(ParentType value) { return 0; }"
+      DFLT_FALSE);
+
+  bool SawParentType = false;
+  bool SawParentFunction = false;
+  Cpp::GetSemanticTokensForCode(
+      [&](const Cpp::SemanticTokenInfo* Tokens, size_t Count) {
+        for (size_t I = 0; I < Count; ++I) {
+          if (!Tokens[I].spelling)
+            continue;
+
+          const std::string Spelling = Tokens[I].spelling;
+          if (Spelling == "ParentType" &&
+              Tokens[I].kind == Cpp::SemanticTokenKind::Struct)
+            SawParentType = true;
+          if (Spelling == "parent_fn" &&
+              Tokens[I].kind == Cpp::SemanticTokenKind::Function)
+            SawParentFunction = true;
+        }
+      },
+      "ParentType value;\nparent_fn(value);", "draft-semantic.cc", 0U, 0U);
+
+  EXPECT_TRUE(SawParentType);
+  EXPECT_TRUE(SawParentFunction);
+}
+#endif
+
 TYPED_TEST(CPPINTEROP_TEST_MODE, Interpreter_ExternalInterpreter) {
 
   if (llvm::sys::RunningOnValgrind())

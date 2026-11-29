@@ -185,12 +185,14 @@ CXTypeKind cxtype_GetTypeKind(QualType T) {
     TKCASE(ExtVector);
     TKCASE(MemberPointer);
     TKCASE(Auto);
-    TKCASE(Elaborated);
-    TKCASE(Pipe);
     TKCASE(Attributed);
     TKCASE(BTFTagAttributed);
     TKCASE(Atomic);
   default:
+    // Check for Elaborated type specifically
+    if (T->isElaboratedTypeSpecifier())
+      return CXType_Unexposed;
+    return CXType_Unexposed;
     return CXType_Unexposed;
   }
 #undef TKCASE
@@ -324,14 +326,14 @@ void clang_Interpreter_addIncludePath(CXInterpreter I, const char* dir) {
 }
 
 namespace CppImpl {
-int Declare(compat::Interpreter& interp, const char* code, bool silent);
+int DeclareImpl(compat::Interpreter& interp, const char* code, bool silent);
 } // namespace CppImpl
 
 enum CXErrorCode clang_Interpreter_declare(CXInterpreter I, const char* code,
                                            bool silent) {
   auto* interp = getInterpreter(I);
 
-  const auto result = Cpp::Declare(*interp, code, silent);
+  const auto result = Cpp::DeclareImpl(*interp, code, silent);
   if (result)
     return CXError_Failure;
 
@@ -407,16 +409,16 @@ CXString clang_Interpreter_searchLibrariesForSymbol(CXInterpreter I,
 }
 
 namespace CppImpl {
-bool InsertOrReplaceJitSymbol(compat::Interpreter& I,
-                              const char* linker_mangled_name,
-                              uint64_t address);
+bool InsertOrReplaceJitSymbolImpl(compat::Interpreter& I,
+                                  const char* linker_mangled_name,
+                                  uint64_t address);
 } // namespace CppImpl
 
 bool clang_Interpreter_insertOrReplaceJitSymbol(CXInterpreter I,
                                                 const char* linker_mangled_name,
                                                 uint64_t address) {
-  return Cpp::InsertOrReplaceJitSymbol(*getInterpreter(I), linker_mangled_name,
-                                       address);
+  return Cpp::InsertOrReplaceJitSymbolImpl(*getInterpreter(I), linker_mangled_name,
+                                           address);
 }
 
 static inline clang::QualType getType(const CXQualType& Ty) {
@@ -519,13 +521,19 @@ CXString clang_getFunctionSignature(CXScope func) {
   return makeCXString("");
 }
 
+namespace CppImpl {
+std::string GetDoxygenCommentImpl(TCppScope_t scope, bool strip_comment_markers);
+CPPINTEROP_API JitCall MakeFunctionCallable(TInterp_t I, TCppConstFunction_t func);
+} // namespace CppImpl
+
 CXString clang_getDoxygenComment(CXScope S, bool strip_comment_markers) {
   if (isNull(S))
     return makeCXString("");
 
   auto* D = getDecl(S);
-  return makeCXString(Cpp::GetDoxygenComment(static_cast<Cpp::TCppScope_t>(D),
-                                             strip_comment_markers));
+  std::string result;
+  result = Cpp::GetDoxygenCommentImpl(static_cast<Cpp::TCppScope_t>(D), strip_comment_markers);
+  return makeCXString(result);
 }
 
 bool clang_isTemplatedFunction(CXScope func) {
@@ -566,7 +574,7 @@ bool clang_existsFunctionTemplate(const char* name, CXScope parent) {
 }
 
 namespace CppImpl {
-TCppScope_t InstantiateTemplate(compat::Interpreter& I, TCppScope_t tmpl,
+TCppScope_t InstantiateTemplateImpl(compat::Interpreter& I, TCppScope_t tmpl,
                                 const TemplateArgInfo* template_args,
                                 size_t template_args_size,
                                 bool instantiate_body = false);
@@ -583,8 +591,8 @@ CXScope clang_instantiateTemplate(CXScope tmpl,
                                         template_args[i].IntegralValue));
   }
 
-  auto* D = static_cast<clang::Decl*>(Cpp::InstantiateTemplate(
-      *I, static_cast<void*>(getDecl(tmpl)), Info.data(), template_args_size));
+  auto* D = static_cast<clang::Decl*>(Cpp::InstantiateTemplateImpl(
+      *I, static_cast<void*>(getDecl(tmpl)), Info.data(), template_args_size, false));
 
   return clang::cxscope::MakeCXScope(D, getNewTU(tmpl));
 }
@@ -594,26 +602,26 @@ CXObject clang_allocate(unsigned int n) { return ::operator new(n); }
 void clang_deallocate(CXObject address) { ::operator delete(address); }
 
 namespace CppImpl {
-void* Construct(compat::Interpreter& interp, TCppScope_t scope,
-                void* arena /*=nullptr*/, TCppIndex_t count);
+void* ConstructImpl(compat::Interpreter& interp, TCppScope_t scope,
+                    void* arena, TCppIndex_t count);
 } // namespace CppImpl
 
 CXObject clang_construct(CXScope scope, void* arena, size_t count) {
-  return Cpp::Construct(*getInterpreter(scope),
-                        static_cast<void*>(getDecl(scope)), arena, count);
+  return Cpp::ConstructImpl(*getInterpreter(scope),
+                             static_cast<void*>(getDecl(scope)), arena, count);
 }
 
 void clang_invoke(CXScope func, void* result, void** args, size_t n,
                   void* self) {
-  Cpp::MakeFunctionCallable(getInterpreter(func), getDecl(func))
+  Cpp::MakeFunctionCallable(static_cast<Cpp::TInterp_t>(getInterpreter(func)), static_cast<Cpp::TCppConstFunction_t>(getDecl(func)))
       .Invoke(result, {args, n}, self);
 }
 
 namespace CppImpl {
-bool Destruct(compat::Interpreter& interp, TCppObject_t This,
-              const clang::Decl* Class, bool withFree, size_t nary);
+bool DestructImpl(compat::Interpreter& interp, TCppObject_t This,
+                  const clang::Decl* Class, bool withFree, size_t nary);
 } // namespace CppImpl
 
 bool clang_destruct(CXObject This, CXScope S, bool withFree, size_t nary) {
-  return Cpp::Destruct(*getInterpreter(S), This, getDecl(S), withFree, nary);
+  return Cpp::DestructImpl(*getInterpreter(S), This, getDecl(S), withFree, nary);
 }

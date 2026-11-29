@@ -71,14 +71,14 @@ include(GNUInstallDirs)
   ## Define supported version of clang and llvm
 
   set(CLANG_MIN_SUPPORTED 19.0)
-  set(CLANG_MAX_SUPPORTED "21.1.x")
-  set(CLANG_VERSION_UPPER_BOUND 22.0.0)
+  set(CLANG_MAX_SUPPORTED "23.x")
+  set(CLANG_VERSION_UPPER_BOUND 24.0.0)
   set(LLD_MIN_SUPPORTED 19.0)
-  set(LLD_MAX_SUPPORTED "21.1.x")
-  set(LLD_VERSION_UPPER_BOUND 22.0.0)
+  set(LLD_MAX_SUPPORTED "23.x")
+  set(LLD_VERSION_UPPER_BOUND 24.0.0)
   set(LLVM_MIN_SUPPORTED 19.0)
-  set(LLVM_MAX_SUPPORTED "21.1.x")
-  set(LLVM_VERSION_UPPER_BOUND 22.0.0)
+  set(LLVM_MAX_SUPPORTED "23.x")
+  set(LLVM_VERSION_UPPER_BOUND 24.0.0)
 
   ## Set Cmake packages search order
 
@@ -323,6 +323,7 @@ if (LLVM_BUILD_MAIN_SRC_DIR)
   # FIXME: We only support in-tree builds of clang, that is clang being built
   # in llvm_src/tools/clang.
   include_directories(SYSTEM ${LLVM_BUILD_MAIN_SRC_DIR}/tools/clang/include/)
+  include_directories(SYSTEM "${LLVM_BUILD_MAIN_SRC_DIR}/../clang/lib/Interpreter")
 
   if (NOT LLVM_BUILD_BINARY_DIR)
     message(FATAL "LLVM_BUILD_* values should be available for the build tree")
@@ -390,6 +391,7 @@ endif()
 include_directories(BEFORE SYSTEM
   ${CMAKE_CURRENT_BINARY_DIR}/include
   ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/lib
   )
 
 #Removes flag due to issue with Google test download when LLVM_ENABLE_WERROR=On

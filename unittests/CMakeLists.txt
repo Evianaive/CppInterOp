@@ -2,26 +2,36 @@ set(CTEST_BUILD_NAME
   ${CMAKE_SYSTEM_NAME}-${CMAKE_HOST_SYSTEM_PROCESSOR}-${CMAKE_BUILD_TYPE})
 enable_testing()
 
-# LLVM builds (not installed llvm) provides gtest.
-if (NOT TARGET GTest::gtest AND NOT TARGET gtest)
+# Check if LLVM provides googletest (llvm_gtest target)
+# LLVM built from source includes googletest in third-party/unittest
+if (TARGET llvm_gtest)
+  message(STATUS "Using LLVM provided googletest (llvm_gtest)")
+  set(gtest_libs llvm_gtest llvm_gtest_main)
+  set(GTEST_INCLUDE_DIR "${LLVM_INCLUDE_DIRS}")
+elseif (NOT TARGET GTest::gtest AND NOT TARGET gtest)
+  # Fall back to downloading googletest
+  message(STATUS "LLVM googletest not found, will download from GitHub")
   include(GoogleTest)
 endif()
 
-if(EMSCRIPTEN)
-  if (TARGET GTest::gtest)
-    # Target names in CMake >= v3.23
-    set(gtest_libs GTest::gtest GTest::gmock)
+# If we still don't have gtest libs defined, use the downloaded ones
+if (NOT DEFINED gtest_libs)
+  if(EMSCRIPTEN)
+    if (TARGET GTest::gtest)
+      # Target names in CMake >= v3.23
+      set(gtest_libs GTest::gtest GTest::gmock)
+    else()
+      set(gtest_libs gtest gmock)
+    endif()
   else()
-    set(gtest_libs gtest gmock)
+    if (TARGET GTest::gtest)
+      # Target names in CMake >= v3.23
+      set(gtest_libs GTest::gtest GTest::gmock GTest::gtest_main)
+    else()
+      set(gtest_libs gtest gtest_main gmock)
+    endif()
+    set(link_pthreads_lib pthread)
   endif()
-else()
-  if (TARGET GTest::gtest)
-    # Target names in CMake >= v3.23
-    set(gtest_libs GTest::gtest GTest::gmock GTest::gtest_main)
-  else()
-    set(gtest_libs gtest gtest_main gmock)
-  endif()
-  set(link_pthreads_lib pthread)
 endif()
 
 add_custom_target(CppInterOpUnitTests)
@@ -49,6 +59,8 @@ function(add_cppinterop_unittest name)
     target_link_libraries(${name} PRIVATE ${ARG_LIBRARIES} ${gtest_libs} ${link_pthreads_lib})
   endif()
   target_link_libraries(${name} PRIVATE clangCppInterOp)
+  # Define CPPINTEROP_BUILDING_LIBRARY to access internal headers
+  target_compile_definitions(${name} PRIVATE CPPINTEROP_BUILDING_LIBRARY)
   if(EMSCRIPTEN)
     if (BUILD_SHARED_LIBS)
       target_compile_definitions(${name} PRIVATE "EMSCRIPTEN_SHARED_LIBRARY")

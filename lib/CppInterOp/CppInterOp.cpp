@@ -9,14 +9,18 @@
 
 #include "CppInterOp/CppInterOp.h"
 
+#include "JITPDBMemoryManager.h"
 #include "Compatibility.h"
 
 #include "clang/AST/Attrs.inc"
+#include "clang/AST/ASTConsumer.h"
+#include "clang/AST/ASTImporter.h"
 #include "clang/AST/CXXInheritance.h"
 #include "clang/AST/Comment.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/DeclAccessPair.h"
 #include "clang/AST/DeclBase.h"
+#include "clang/AST/DeclLookups.h"
 #include "clang/AST/DeclCXX.h"
 #include "clang/AST/DeclarationName.h"
 #include "clang/AST/Expr.h"
@@ -26,10 +30,14 @@
 #include "clang/AST/NestedNameSpecifier.h"
 #include "clang/AST/QualTypeNames.h"
 #include "clang/AST/RawCommentList.h"
+#include "clang/AST/RecursiveASTVisitor.h"
 #include "clang/AST/RecordLayout.h"
 #include "clang/AST/Stmt.h"
 #include "clang/AST/Type.h"
+#include "clang/AST/TypeLoc.h"
+#include "clang/AST/ExternalASTSource.h"
 #include "clang/Basic/DiagnosticSema.h"
+#include "clang/Basic/Diagnostic.h"
 #include "clang/Basic/Linkage.h"
 #include "clang/Basic/OperatorKinds.h"
 #include "clang/Basic/SourceLocation.h"
@@ -37,13 +45,33 @@
 #include "clang/Basic/Specifiers.h"
 #include "clang/Basic/Version.h"
 #include "clang/Frontend/CompilerInstance.h"
+#include "clang/Frontend/FrontendOptions.h"
 #include "clang/Interpreter/Interpreter.h"
+#include "clang/Parse/ParseAST.h"
 #include "clang/Sema/Lookup.h"
 #include "clang/Sema/Overload.h"
 #include "clang/Sema/Ownership.h"
 #include "clang/Sema/Redeclaration.h"
 #include "clang/Sema/Sema.h"
 #include "clang/Sema/TemplateDeduction.h"
+#include "clang/Lex/HeaderSearch.h"
+#include "clang/Lex/HeaderSearchOptions.h"
+#include "clang/Lex/Lexer.h"
+#include "clang/Lex/PreprocessorOptions.h"
+
+#include "clang/Driver/Driver.h"
+#include "clang/Driver/Compilation.h"
+#include "clang/Driver/Job.h"
+#include "clang/CodeGen/ObjectFilePCHContainerWriter.h"
+#include "clang/Serialization/ObjectFilePCHContainerReader.h"
+#include "clang/Serialization/PCHContainerOperations.h"
+#include "clang/FrontendTool/Utils.h"
+#include "clang/Frontend/TextDiagnosticBuffer.h"
+#include "clang/Frontend/TextDiagnosticPrinter.h"
+#include "clang/Frontend/CompilerInvocation.h"
+#include "clang/Frontend/Utils.h"
+#include "clang/Basic/DiagnosticIDs.h"
+#include "clang/Options/OptionUtils.h"
 
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
@@ -62,21 +90,26 @@
 #include "llvm/Support/Error.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/ManagedStatic.h"
+#include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/TargetParser/Host.h"
 #include "llvm/TargetParser/Triple.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cstddef>
+#include <cstdlib>
 #include <cstdint>
 #include <cstdio>
 #include <deque>
+#include <functional>
 #include <iostream>
 #include <iterator>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <stack>
@@ -101,6 +134,20 @@
 #include <dlfcn.h>
 #include <unistd.h>
 #endif // WIN32
+#include "IncrementalParser.h"
+
+#include "DefinePrivateMemberPtr.h"
+// Private accessor for CppInternal::Interpreter::inner
+struct InterpreterInnerAccess {
+  using Type = std::unique_ptr<clang::Interpreter> CppInternal::Interpreter::*;
+};
+template struct TStaticPtrInit<InterpreterInnerAccess, &CppInternal::Interpreter::inner>;
+
+// Private accessor for clang::Interpreter::IncrParser
+struct InterpreterPTUsAccess {
+  using Type = std::list<clang::PartialTranslationUnit> clang::Interpreter::*;
+};
+template struct TStaticPtrInit<InterpreterPTUsAccess, &clang::Interpreter::PTUs>;
 
 //  Runtime symbols required if the library using JIT (Cpp::Evaluate) does
 //  not link to llvm
@@ -124,53 +171,17 @@ namespace CppImpl {
 using namespace clang;
 using namespace llvm;
 
-struct InterpreterInfo {
-  compat::Interpreter* Interpreter = nullptr;
-  bool isOwned = true;
-  InterpreterInfo(compat::Interpreter* I, bool Owned)
-      : Interpreter(I), isOwned(Owned) {}
+// InterpreterInfo removed - CppInterpWrapper manages the interpreter directly
 
-  // Enable move constructors.
-  InterpreterInfo(InterpreterInfo&& other) noexcept
-      : Interpreter(other.Interpreter), isOwned(other.isOwned) {
-    other.Interpreter = nullptr;
-    other.isOwned = false;
-  }
-  InterpreterInfo& operator=(InterpreterInfo&& other) noexcept {
-    if (this != &other) {
-      // Delete current resource if owned
-      if (isOwned)
-        delete Interpreter;
-
-      Interpreter = other.Interpreter;
-      isOwned = other.isOwned;
-
-      other.Interpreter = nullptr;
-      other.isOwned = false;
-    }
-    return *this;
-  }
-
-  ~InterpreterInfo() {
-    if (isOwned)
-      delete Interpreter;
-  }
-
-  // Disable copy semantics (to avoid accidental double deletes)
-  InterpreterInfo(const InterpreterInfo&) = delete;
-  InterpreterInfo& operator=(const InterpreterInfo&) = delete;
-};
-
-// std::deque avoids relocations and calling the dtor of InterpreterInfo.
-static llvm::ManagedStatic<std::deque<InterpreterInfo>> sInterpreters;
-
-static compat::Interpreter& getInterp() {
-  assert(!sInterpreters->empty() &&
-         "Interpreter instance must be set before calling this!");
-  return *sInterpreters->back().Interpreter;
+template<typename T>
+compat::Interpreter& getInterp(T&& Wrapper) {
+  return *static_cast<compat::Interpreter*>(Wrapper.GetInterpreter());
 }
-static clang::Sema& getSema() { return getInterp().getCI()->getSema(); }
-static clang::ASTContext& getASTContext() { return getSema().getASTContext(); }
+template<typename T>
+clang::Sema& getSema(T&& Wrapper) { return getInterp(std::forward<T>(Wrapper)).getCI()->getSema(); }
+template<typename T>
+clang::ASTContext& getASTContext(T&& Wrapper) { return getSema(std::forward<T>(Wrapper)).getASTContext(); }
+
 
 static void ForceCodeGen(Decl* D, compat::Interpreter& I) {
   // The decl was deferred by CodeGen. Force its emission.
@@ -212,11 +223,15 @@ static void ForceCodeGen(Decl* D, compat::Interpreter& I) {
 bool JitCall::AreArgumentsValid(void* result, ArgList args, void* self,
                                 size_t nary) const {
   bool Valid = true;
-  if (Cpp::IsConstructor(m_FD)) {
+  const auto* D = static_cast<const Decl*>(m_FD);
+  const auto* FD = cast<FunctionDecl>(D);
+  const bool isCtor = isa<CXXConstructorDecl>(D);
+  const bool isDtor = isa<CXXDestructorDecl>(D);
+  if (isCtor) {
     assert(result && "Must pass the location of the created object!");
     Valid &= (bool)result;
   }
-  if (Cpp::GetFunctionRequiredArgs(m_FD) > args.m_ArgSize) {
+  if (FD->getMinRequiredArguments() > args.m_ArgSize) {
     assert(0 && "Must pass at least the minimal number of args!");
     Valid = false;
   }
@@ -224,22 +239,24 @@ bool JitCall::AreArgumentsValid(void* result, ArgList args, void* self,
     assert(args.m_Args != nullptr && "Must pass an argument list!");
     Valid &= (bool)args.m_Args;
   }
-  if (!Cpp::IsConstructor(m_FD) && !Cpp::IsDestructor(m_FD) &&
-      Cpp::IsMethod(m_FD) && !Cpp::IsStaticMethod(m_FD)) {
-    assert(self && "Must pass the pointer to object");
-    Valid &= (bool)self;
+  if (!isCtor && !isDtor) {
+    if (const auto* MD = dyn_cast<CXXMethodDecl>(D)) {
+      if (!MD->isStatic()) {
+        assert(self && "Must pass the pointer to object");
+        Valid &= (bool)self;
+      }
+    }
   }
-  const auto* FD = cast<FunctionDecl>((const Decl*)m_FD);
   if (!FD->getReturnType()->isVoidType() && !result) {
     assert(0 && "We are discarding the return type of the function!");
     Valid = false;
   }
-  if (Cpp::IsConstructor(m_FD) && nary == 0UL) {
+  if (isCtor && nary == 0UL) {
     assert(0 && "Number of objects to construct should be atleast 1");
     Valid = false;
   }
-  if (Cpp::IsConstructor(m_FD)) {
-    const auto* CD = cast<CXXConstructorDecl>((const Decl*)m_FD);
+  if (isCtor) {
+    const auto* CD = cast<CXXConstructorDecl>(D);
     if (CD->getMinRequiredArguments() != 0 && nary > 1) {
       assert(0 &&
              "Cannot pass initialization parameters to array new construction");
@@ -260,7 +277,7 @@ void JitCall::ReportInvokeStart(void* result, ArgList args, void* self) const {
   LLVM_DEBUG(dbgs() << "Run '" << Name << "', compiled at: "
                     << (void*)m_GenericCall << " with result at: " << result
                     << " , args at: " << args.m_Args << " , arg count: "
-                    << args.m_ArgSize << " , self at: " << self << "\n";);
+                    << args.m_ArgSize << " , self at: " << self << "\n");
 }
 
 void JitCall::ReportInvokeStart(void* object, unsigned long nary,
@@ -276,8 +293,17 @@ void JitCall::ReportInvokeStart(void* object, unsigned long nary,
 
 #undef DEBUG_TYPE
 
-std::string GetVersion() {
-  const char* const VERSION = CPPINTEROP_VERSION;
+int CppInterpWrapper::GetPTUCounts() const {
+  auto& Inner = (m_Interpreter->*(TPrivateAccessor<InterpreterInnerAccess>::MemberPtr));
+  return (Inner.get()->*(TPrivateAccessor<InterpreterPTUsAccess>::MemberPtr)).size();
+}
+// int CppInterpWrapper::GetPTUCounts() const {
+//   
+//   return m_Interpreter->inner->IncrParser->PTUs.size();
+// }
+
+static std::string GetVersionImpl() {
+const char* const VERSION = CPPINTEROP_VERSION;
   std::string fullVersion = "CppInterOp version";
   fullVersion += VERSION;
   fullVersion += "\n (based on "
@@ -289,6 +315,11 @@ std::string GetVersion() {
   return fullVersion + "[" + clang::getClangFullVersion() + "])\n";
 }
 
+void CppInterpWrapper::GetVersion(CppCallback<void(const char*)> callback) {
+  if (callback)
+    callback(GetVersionImpl().c_str());
+}
+
 std::string Demangle(const std::string& mangled_name) {
 #ifdef _WIN32
   std::string demangle = microsoftDemangle(mangled_name, nullptr, nullptr);
@@ -298,18 +329,24 @@ std::string Demangle(const std::string& mangled_name) {
   return demangle;
 }
 
-void EnableDebugOutput(bool value /* =true*/) { llvm::DebugFlag = value; }
+void CppInterpWrapper::Demangle(const char* mangled_name,
+              CppCallback<void(const char*)> callback) {
+  std::string demangled = CppImpl::Demangle(std::string(mangled_name));
+  callback(demangled.c_str());
+}
 
-bool IsDebugOutputEnabled() { return llvm::DebugFlag; }
+void CppInterpWrapper::EnableDebugOutput(bool value /* =true*/) { llvm::DebugFlag = value; }
 
-static void InstantiateFunctionDefinition(Decl* D) {
-  compat::SynthesizingCodeRAII RAII(&getInterp());
+bool CppInterpWrapper::IsDebugOutputEnabled() { return llvm::DebugFlag; }
+
+static void InstantiateFunctionDefinition(Decl* D, CppInterpWrapper& Wrapper) {
+  compat::SynthesizingCodeRAII RAII(&getInterp(Wrapper));
   if (auto* FD = llvm::dyn_cast_or_null<FunctionDecl>(D)) {
-    getSema().InstantiateFunctionDefinition(SourceLocation(), FD,
+    getSema(Wrapper).InstantiateFunctionDefinition(SourceLocation(), FD,
                                             /*Recursive=*/true,
                                             /*DefinitionRequired=*/true);
     // FIXME: this can go into a RAII object
-    clang::DiagnosticsEngine& Diags = getSema().getDiagnostics();
+    clang::DiagnosticsEngine& Diags = getSema(Wrapper).getDiagnostics();
     if (!FD->isDefined() && Diags.hasErrorOccurred()) {
       // instantiation failed, need to reset DiagnosticsEngine
       Diags.Reset(/*soft=*/true);
@@ -318,7 +355,7 @@ static void InstantiateFunctionDefinition(Decl* D) {
   }
 }
 
-bool IsAggregate(TCppScope_t scope) {
+bool CppInterpWrapper::IsAggregate(TCppScope_t scope) {
   Decl* D = static_cast<Decl*>(scope);
 
   // Aggregates are only arrays or tag decls.
@@ -333,27 +370,27 @@ bool IsAggregate(TCppScope_t scope) {
   return false;
 }
 
-bool IsNamespace(TCppScope_t scope) {
+bool CppInterpWrapper::IsNamespace(TCppScope_t scope) {
   Decl* D = static_cast<Decl*>(scope);
   return isa<NamespaceDecl>(D);
 }
 
-bool IsClass(TCppScope_t scope) {
+bool CppInterpWrapper::IsClass(TCppScope_t scope) {
   Decl* D = static_cast<Decl*>(scope);
   return isa<CXXRecordDecl>(D);
 }
 
-bool IsFunction(TCppScope_t scope) {
+bool CppInterpWrapper::IsFunction(TCppScope_t scope) {
   Decl* D = static_cast<Decl*>(scope);
   return isa<FunctionDecl>(D);
 }
 
-bool IsFunctionPointerType(TCppType_t type) {
+bool CppInterpWrapper::IsFunctionPointerType(TCppType_t type) {
   QualType QT = QualType::getFromOpaquePtr(type);
   return QT->isFunctionPointerType();
 }
 
-bool IsClassPolymorphic(TCppScope_t klass) {
+bool CppInterpWrapper::IsClassPolymorphic(TCppScope_t klass) {
   Decl* D = static_cast<Decl*>(klass);
   if (auto* CXXRD = llvm::dyn_cast<CXXRecordDecl>(D))
     if (auto* CXXRDD = CXXRD->getDefinition())
@@ -367,7 +404,7 @@ static SourceLocation GetValidSLoc(Sema& semaRef) {
 }
 
 // See TClingClassInfo::IsLoaded
-bool IsComplete(TCppScope_t scope) {
+bool CppInterpWrapper::IsComplete(TCppScope_t scope) {
   if (!scope)
     return false;
 
@@ -375,9 +412,9 @@ bool IsComplete(TCppScope_t scope) {
 
   if (isa<ClassTemplateSpecializationDecl>(D)) {
     QualType QT = QualType::getFromOpaquePtr(GetTypeFromScope(scope));
-    clang::Sema& S = getSema();
+    clang::Sema& S = getSema(*this);
     SourceLocation fakeLoc = GetValidSLoc(S);
-    compat::SynthesizingCodeRAII RAII(&getInterp());
+    compat::SynthesizingCodeRAII RAII(&getInterp(*this));
     return S.isCompleteType(fakeLoc, QT);
   }
 
@@ -390,7 +427,7 @@ bool IsComplete(TCppScope_t scope) {
   return true;
 }
 
-size_t SizeOf(TCppScope_t scope) {
+size_t CppInterpWrapper::SizeOf(TCppScope_t scope) {
   assert(scope);
   if (!IsComplete(scope))
     return 0;
@@ -404,7 +441,7 @@ size_t SizeOf(TCppScope_t scope) {
   return 0;
 }
 
-bool IsBuiltin(TCppType_t type) {
+bool CppInterpWrapper::IsBuiltin(TCppType_t type) {
   QualType Ty = QualType::getFromOpaquePtr(type);
   if (Ty->isBuiltinType() || Ty->isAnyComplexType())
     return true;
@@ -412,22 +449,22 @@ bool IsBuiltin(TCppType_t type) {
   return llvm::StringRef(Ty.getAsString()).contains("complex");
 }
 
-bool IsTemplate(TCppScope_t handle) {
+bool CppInterpWrapper::IsTemplate(TCppScope_t handle) {
   auto* D = (clang::Decl*)handle;
   return llvm::isa_and_nonnull<clang::TemplateDecl>(D);
 }
 
-bool IsTemplateSpecialization(TCppScope_t handle) {
+bool CppInterpWrapper::IsTemplateSpecialization(TCppScope_t handle) {
   auto* D = (clang::Decl*)handle;
   return llvm::isa_and_nonnull<clang::ClassTemplateSpecializationDecl>(D);
 }
 
-bool IsTypedefed(TCppScope_t handle) {
+bool CppInterpWrapper::IsTypedefed(TCppScope_t handle) {
   auto* D = (clang::Decl*)handle;
   return llvm::isa_and_nonnull<clang::TypedefNameDecl>(D);
 }
 
-bool IsAbstract(TCppType_t klass) {
+bool CppInterpWrapper::IsAbstract(TCppType_t klass) {
   auto* D = (clang::Decl*)klass;
   if (auto* CXXRD = llvm::dyn_cast_or_null<clang::CXXRecordDecl>(D))
     return CXXRD->isAbstract();
@@ -435,17 +472,17 @@ bool IsAbstract(TCppType_t klass) {
   return false;
 }
 
-bool IsEnumScope(TCppScope_t handle) {
+bool CppInterpWrapper::IsEnumScope(TCppScope_t handle) {
   auto* D = (clang::Decl*)handle;
   return llvm::isa_and_nonnull<clang::EnumDecl>(D);
 }
 
-bool IsEnumConstant(TCppScope_t handle) {
+bool CppInterpWrapper::IsEnumConstant(TCppScope_t handle) {
   auto* D = (clang::Decl*)handle;
   return llvm::isa_and_nonnull<clang::EnumConstantDecl>(D);
 }
 
-bool IsEnumType(TCppType_t type) {
+bool CppInterpWrapper::IsEnumType(TCppType_t type) {
   QualType QT = QualType::getFromOpaquePtr(type);
   return QT->isEnumeralType();
 }
@@ -492,11 +529,12 @@ static bool isSmartPointer(const RecordType* RT) {
   return !CXXRecord->forallBases(FindOverloadedOperators);
 }
 
-bool IsSmartPtrType(TCppType_t type) {
+static std::string GetTypeAsStringImpl(TCppType_t var);
+bool CppInterpWrapper::IsSmartPtrType(TCppType_t type) {
   QualType QT = QualType::getFromOpaquePtr(type);
   if (const RecordType* RT = QT->getAs<RecordType>()) {
     // Add quick checks for the std smart prts to cover most of the cases.
-    std::string typeString = GetTypeAsString(type);
+    std::string typeString = GetTypeAsStringImpl(type);
     llvm::StringRef tsRef(typeString);
     if (tsRef.starts_with("std::unique_ptr") ||
         tsRef.starts_with("std::shared_ptr") ||
@@ -507,7 +545,7 @@ bool IsSmartPtrType(TCppType_t type) {
   return false;
 }
 
-TCppType_t GetIntegerTypeFromEnumScope(TCppScope_t handle) {
+TCppType_t CppInterpWrapper::GetIntegerTypeFromEnumScope(TCppScope_t handle) {
   auto* D = (clang::Decl*)handle;
   if (auto* ED = llvm::dyn_cast_or_null<clang::EnumDecl>(D)) {
     return ED->getIntegerType().getAsOpaquePtr();
@@ -516,7 +554,7 @@ TCppType_t GetIntegerTypeFromEnumScope(TCppScope_t handle) {
   return 0;
 }
 
-TCppType_t GetIntegerTypeFromEnumType(TCppType_t enum_type) {
+TCppType_t CppInterpWrapper::GetIntegerTypeFromEnumType(TCppType_t enum_type) {
   if (!enum_type)
     return nullptr;
 
@@ -527,8 +565,12 @@ TCppType_t GetIntegerTypeFromEnumType(TCppType_t enum_type) {
   return nullptr;
 }
 
-std::vector<TCppScope_t> GetEnumConstants(TCppScope_t handle) {
-  auto* D = (clang::Decl*)handle;
+void CppInterpWrapper::GetEnumConstants(TCppScope_t scope,
+                      CppCallback<void(const TCppScope_t*, size_t)> callback) {
+  if (!callback)
+    return;
+
+  auto* D = (clang::Decl*)scope;
 
   if (auto* ED = llvm::dyn_cast_or_null<clang::EnumDecl>(D)) {
     std::vector<TCppScope_t> enum_constants;
@@ -536,13 +578,14 @@ std::vector<TCppScope_t> GetEnumConstants(TCppScope_t handle) {
       enum_constants.push_back((TCppScope_t)ECD);
     }
 
-    return enum_constants;
+    callback(enum_constants.data(), enum_constants.size());
+    return;
   }
 
-  return {};
+  callback(nullptr, 0);
 }
 
-TCppType_t GetEnumConstantType(TCppScope_t handle) {
+TCppType_t CppInterpWrapper::GetEnumConstantType(TCppScope_t handle) {
   if (!handle)
     return nullptr;
 
@@ -553,7 +596,7 @@ TCppType_t GetEnumConstantType(TCppScope_t handle) {
   return 0;
 }
 
-TCppIndex_t GetEnumConstantValue(TCppScope_t handle) {
+TCppIndex_t CppInterpWrapper::GetEnumConstantValue(TCppScope_t handle) {
   auto* D = (clang::Decl*)handle;
   if (auto* ECD = llvm::dyn_cast_or_null<clang::EnumConstantDecl>(D)) {
     const llvm::APSInt& Val = ECD->getInitVal();
@@ -562,23 +605,23 @@ TCppIndex_t GetEnumConstantValue(TCppScope_t handle) {
   return 0;
 }
 
-size_t GetSizeOfType(TCppType_t type) {
+size_t CppInterpWrapper::GetSizeOfType(TCppType_t type) {
   QualType QT = QualType::getFromOpaquePtr(type);
   if (const TagType* TT = QT->getAs<TagType>())
     return SizeOf(TT->getDecl());
 
   // FIXME: Can we get the size of a non-tag type?
-  auto TI = getSema().getASTContext().getTypeInfo(QT);
+  auto TI = getSema(*this).getASTContext().getTypeInfo(QT);
   size_t TypeSize = TI.Width;
   return TypeSize / 8;
 }
 
-bool IsVariable(TCppScope_t scope) {
+bool CppInterpWrapper::IsVariable(TCppScope_t scope) {
   auto* D = (clang::Decl*)scope;
   return llvm::isa_and_nonnull<clang::VarDecl>(D);
 }
 
-std::string GetName(TCppType_t klass) {
+static std::string GetNameImpl(TCppScope_t klass) {
   auto* D = (clang::NamedDecl*)klass;
 
   if (llvm::isa_and_nonnull<TranslationUnitDecl>(D)) {
@@ -592,9 +635,15 @@ std::string GetName(TCppType_t klass) {
   return "<unnamed>";
 }
 
-std::string GetCompleteName(TCppType_t klass) {
-  auto& C = getSema().getASTContext();
+void CppInterpWrapper::GetName(TCppScope_t klass, CppCallback<void(const char*)> callback) {
+  if (callback)
+    callback(GetNameImpl(klass).c_str());
+}
+
+static std::string GetCompleteNameImpl(TCppScope_t klass, CppInterpWrapper& Wrapper) {
+  auto& C = getSema(Wrapper).getASTContext();
   auto* D = (Decl*)klass;
+  // auto& C = D->getASTContext();
 
   PrintingPolicy Policy = C.getPrintingPolicy();
   Policy.SuppressUnwrittenScope = true;
@@ -607,7 +656,11 @@ std::string GetCompleteName(TCppType_t klass) {
   if (auto* ND = llvm::dyn_cast_or_null<NamedDecl>(D)) {
     if (auto* TD = llvm::dyn_cast<TagDecl>(ND)) {
       std::string type_name;
+#if GET_TAG_DECL_TYPE_AVAILABLE
       QualType QT = C.getTagDeclType(TD);
+#else
+      QualType QT = C.getTagType(clang::ElaboratedTypeKeyword::None, std::nullopt, TD, false);
+#endif
       QT.getAsStringInternal(type_name, Policy);
       return type_name;
     }
@@ -629,7 +682,12 @@ std::string GetCompleteName(TCppType_t klass) {
   return "<unnamed>";
 }
 
-std::string GetQualifiedName(TCppType_t klass) {
+void CppInterpWrapper::GetCompleteName(TCppScope_t klass, CppCallback<void(const char*)> callback) {
+  if (callback)
+    callback(GetCompleteNameImpl(klass, *this).c_str());
+}
+
+static std::string GetQualifiedNameImpl(TCppScope_t klass) {
   auto* D = (Decl*)klass;
   if (auto* ND = llvm::dyn_cast_or_null<NamedDecl>(D)) {
     return ND->getQualifiedNameAsString();
@@ -642,19 +700,30 @@ std::string GetQualifiedName(TCppType_t klass) {
   return "<unnamed>";
 }
 
+void CppInterpWrapper::GetQualifiedName(TCppScope_t klass, CppCallback<void(const char*)> callback) {
+  if (callback)
+    callback(GetQualifiedNameImpl(klass).c_str());
+}
+
 // FIXME: Figure out how to merge with GetCompleteName.
-std::string GetQualifiedCompleteName(TCppType_t klass) {
-  auto& C = getSema().getASTContext();
+static std::string GetQualifiedCompleteNameImpl(TCppScope_t klass, CppInterpWrapper& Wrapper) {
+  auto& C = getSema(Wrapper).getASTContext();
   auto* D = (Decl*)klass;
 
   if (auto* ND = llvm::dyn_cast_or_null<NamedDecl>(D)) {
     if (auto* TD = llvm::dyn_cast<TagDecl>(ND)) {
       std::string type_name;
+#if GET_TAG_DECL_TYPE_AVAILABLE
       QualType QT = C.getTagDeclType(TD);
+#else
+      QualType QT = C.getTagType(clang::ElaboratedTypeKeyword::None, std::nullopt, TD, false);
+#endif
       PrintingPolicy PP = C.getPrintingPolicy();
       PP.FullyQualifiedName = true;
       PP.SuppressUnwrittenScope = true;
+#if SUPPPRESS_ELABORATION_AVAILABLE
       PP.SuppressElaboration = true;
+#endif
       QT.getAsStringInternal(type_name, PP);
 
       return type_name;
@@ -670,7 +739,12 @@ std::string GetQualifiedCompleteName(TCppType_t klass) {
   return "<unnamed>";
 }
 
-std::string GetDoxygenComment(TCppScope_t scope, bool strip_comment_markers) {
+void CppInterpWrapper::GetQualifiedCompleteName(TCppScope_t klass, CppCallback<void(const char*)> callback) {
+  if (callback)
+    callback(GetQualifiedCompleteNameImpl(klass, *this).c_str());
+}
+
+std::string GetDoxygenCommentImpl(TCppScope_t scope, bool strip_comment_markers) {
   auto* D = static_cast<Decl*>(scope);
   if (!D)
     return "";
@@ -692,7 +766,16 @@ std::string GetDoxygenComment(TCppScope_t scope, bool strip_comment_markers) {
   return RC->getFormattedText(SM, C.getDiagnostics());
 }
 
-std::vector<TCppScope_t> GetUsingNamespaces(TCppScope_t scope) {
+void CppInterpWrapper::GetDoxygenComment(TCppScope_t scope, CppCallback<void(const char*)> callback, bool strip_comment_markers) {
+  if (callback)
+    callback(GetDoxygenCommentImpl(scope, strip_comment_markers).c_str());
+}
+
+void CppInterpWrapper::GetUsingNamespaces(TCppScope_t scope,
+                        CppCallback<void(const TCppScope_t*, size_t)> callback) {
+  if (!callback)
+    return;
+
   auto* D = (clang::Decl*)scope;
 
   if (auto* DC = llvm::dyn_cast_or_null<clang::DeclContext>(D)) {
@@ -700,17 +783,31 @@ std::vector<TCppScope_t> GetUsingNamespaces(TCppScope_t scope) {
     for (auto UD : DC->using_directives()) {
       namespaces.push_back((TCppScope_t)UD->getNominatedNamespace());
     }
-    return namespaces;
+    callback(namespaces.data(), namespaces.size());
+    return;
   }
 
-  return {};
+  callback(nullptr, 0);
 }
 
-TCppScope_t GetGlobalScope() {
-  return getSema().getASTContext().getTranslationUnitDecl()->getFirstDecl();
+TCppScope_t CppInterpWrapper::GetGlobalScope() {
+  return getSema(*this).getASTContext().getTranslationUnitDecl()->getFirstDecl();
 }
 
-static Decl* GetScopeFromType(QualType QT) {
+TCppScope_t CppInterpWrapper::GetUnitScope(int Index) {
+  auto& Inner = (m_Interpreter->*(TPrivateAccessor<InterpreterInnerAccess>::MemberPtr));
+  auto& PTUs = (Inner.get()->*(TPrivateAccessor<InterpreterPTUsAccess>::MemberPtr));
+  auto it = PTUs.begin();
+  if (Index < 0) {
+    it = PTUs.end();
+    std::advance(it, Index);
+  } else {
+    std::advance(it, Index);
+  }
+  return it->TUPart;
+}
+
+static Decl* GetScopeFromTypeQT(QualType QT) {
   if (auto* Type = QT.getCanonicalType().getTypePtrOrNull()) {
     Type = Type->getPointeeOrArrayElementType();
     Type = Type->getUnqualifiedDesugaredType();
@@ -723,14 +820,14 @@ static Decl* GetScopeFromType(QualType QT) {
   return 0;
 }
 
-TCppScope_t GetScopeFromType(TCppType_t type) {
+TCppScope_t CppInterpWrapper::GetScopeFromType(TCppType_t type) {
   QualType QT = QualType::getFromOpaquePtr(type);
-  return (TCppScope_t)GetScopeFromType(QT);
+  return (TCppScope_t)GetScopeFromTypeQT(QT);
 }
 
-static clang::Decl* GetUnderlyingScope(clang::Decl* D) {
+static clang::Decl* GetUnderlyingScopeDecl(clang::Decl* D) {
   if (auto* TND = dyn_cast_or_null<TypedefNameDecl>(D)) {
-    if (auto* Scope = GetScopeFromType(TND->getUnderlyingType()))
+    if (auto* Scope = GetScopeFromTypeQT(TND->getUnderlyingType()))
       D = Scope;
   } else if (auto* USS = dyn_cast_or_null<UsingShadowDecl>(D)) {
     if (auto* Scope = USS->getTargetDecl())
@@ -740,21 +837,25 @@ static clang::Decl* GetUnderlyingScope(clang::Decl* D) {
   return D->getCanonicalDecl();
 }
 
-TCppScope_t GetUnderlyingScope(TCppScope_t scope) {
+TCppScope_t CppInterpWrapper::GetUnderlyingScope(TCppScope_t scope) {
   if (!scope)
     return 0;
-  return GetUnderlyingScope((clang::Decl*)scope);
+  return GetUnderlyingScopeDecl((clang::Decl*)scope);
 }
 
-TCppScope_t GetScope(const std::string& name, TCppScope_t parent) {
+TCppScope_t CppInterpWrapper::GetScope(const char* name, TCppScope_t parent) {
+  if (!name)
+    return GetGlobalScope();
+
+  std::string name_str(name);
   // FIXME: GetScope should be replaced by a general purpose lookup
   // and filter function. The function should be like GetNamed but
   // also take in a filter parameter which determines which results
   // to pass back
-  if (name == "")
+  if (name_str == "")
     return GetGlobalScope();
 
-  auto* ND = (NamedDecl*)GetNamed(name, parent);
+  auto* ND = (NamedDecl*)GetNamed(name_str.c_str(), parent);
 
   if (!ND || ND == (NamedDecl*)-1)
     return 0;
@@ -767,33 +868,37 @@ TCppScope_t GetScope(const std::string& name, TCppScope_t parent) {
   return 0;
 }
 
-TCppScope_t GetScopeFromCompleteName(const std::string& name) {
+TCppScope_t CppInterpWrapper::GetScopeFromCompleteName(const char* raw_name) {
+  std::string name(raw_name);
   std::string delim = "::";
   size_t start = 0;
   size_t end = name.find(delim);
   TCppScope_t curr_scope = 0;
   while (end != std::string::npos) {
-    curr_scope = GetScope(name.substr(start, end - start), curr_scope);
+    curr_scope = GetScope(name.substr(start, end - start).c_str(), curr_scope);
     start = end + delim.length();
     end = name.find(delim, start);
   }
-  return GetScope(name.substr(start, end), curr_scope);
+  return GetScope(name.substr(start, end).c_str(), curr_scope);
 }
 
-TCppScope_t GetNamed(const std::string& name,
+TCppScope_t CppInterpWrapper::GetNamed(const char* name,
                      TCppScope_t parent /*= nullptr*/) {
+  if (!name)
+    return 0;
+
   clang::DeclContext* Within = 0;
   if (parent) {
     auto* D = (clang::Decl*)parent;
-    D = GetUnderlyingScope(D);
+    D = GetUnderlyingScopeDecl(D);
     Within = llvm::dyn_cast<clang::DeclContext>(D);
   }
 #ifdef CPPINTEROP_USE_CLING
   if (Within)
     Within->getPrimaryContext()->buildLookup();
 #endif
-  compat::SynthesizingCodeRAII RAII(&getInterp());
-  auto* ND = CppInternal::utils::Lookup::Named(&getSema(), name, Within);
+  compat::SynthesizingCodeRAII RAII(&getInterp(*this));
+  auto* ND = CppInternal::utils::Lookup::Named(&getSema(*this), name, Within);
   if (ND && ND != (clang::NamedDecl*)-1) {
     return (TCppScope_t)(ND->getCanonicalDecl());
   }
@@ -801,7 +906,7 @@ TCppScope_t GetNamed(const std::string& name,
   return 0;
 }
 
-TCppScope_t GetParentScope(TCppScope_t scope) {
+TCppScope_t CppInterpWrapper::GetParentScope(TCppScope_t scope) {
   auto* D = (clang::Decl*)scope;
 
   if (llvm::isa_and_nonnull<TranslationUnitDecl>(D)) {
@@ -820,12 +925,12 @@ TCppScope_t GetParentScope(TCppScope_t scope) {
   return (TCppScope_t)P;
 }
 
-TCppIndex_t GetNumBases(TCppScope_t klass) {
+TCppIndex_t CppInterpWrapper::GetNumBases(TCppScope_t klass) {
   auto* D = (Decl*)klass;
 
   if (auto* CTSD = llvm::dyn_cast_or_null<ClassTemplateSpecializationDecl>(D))
     if (!CTSD->hasDefinition())
-      compat::InstantiateClassTemplateSpecialization(getInterp(), CTSD);
+      compat::InstantiateClassTemplateSpecialization(getInterp(*this), CTSD);
   if (auto* CXXRD = llvm::dyn_cast_or_null<CXXRecordDecl>(D)) {
     if (CXXRD->hasDefinition())
       return CXXRD->getNumBases();
@@ -834,7 +939,7 @@ TCppIndex_t GetNumBases(TCppScope_t klass) {
   return 0;
 }
 
-TCppScope_t GetBaseClass(TCppScope_t klass, TCppIndex_t ibase) {
+TCppScope_t CppInterpWrapper::GetBaseClass(TCppScope_t klass, TCppIndex_t ibase) {
   auto* D = (Decl*)klass;
   auto* CXXRD = llvm::dyn_cast_or_null<CXXRecordDecl>(D);
   if (!CXXRD || CXXRD->getNumBases() <= ibase)
@@ -849,7 +954,7 @@ TCppScope_t GetBaseClass(TCppScope_t klass, TCppIndex_t ibase) {
 
 // FIXME: Consider dropping this interface as it seems the same as
 // IsTypeDerivedFrom.
-bool IsSubclass(TCppScope_t derived, TCppScope_t base) {
+bool CppInterpWrapper::IsSubclass(TCppScope_t derived, TCppScope_t base) {
   if (derived == base)
     return true;
 
@@ -915,7 +1020,7 @@ static unsigned ComputeBaseOffset(const ASTContext& Context,
   return NonVirtualOffset.getQuantity();
 }
 
-int64_t GetBaseClassOffset(TCppScope_t derived, TCppScope_t base) {
+int64_t CppInterpWrapper::GetBaseClassOffset(TCppScope_t derived, TCppScope_t base) {
   if (base == derived)
     return 0;
 
@@ -932,28 +1037,29 @@ int64_t GetBaseClassOffset(TCppScope_t derived, TCppScope_t base) {
   DCXXRD->isDerivedFrom(BCXXRD, Paths);
 
   // FIXME: We might want to cache these requests as they seem expensive.
-  return ComputeBaseOffset(getSema().getASTContext(), DCXXRD, Paths.front());
+  return ComputeBaseOffset(getSema(*this).getASTContext(), DCXXRD, Paths.front());
 }
 
 template <typename DeclType>
 static void GetClassDecls(TCppScope_t klass,
-                          std::vector<TCppFunction_t>& methods) {
+                          std::vector<TCppFunction_t>& methods,
+                          CppInterpWrapper& Wrapper) {
   if (!klass)
     return;
 
   auto* D = (clang::Decl*)klass;
 
   if (auto* TD = dyn_cast<TypedefNameDecl>(D))
-    D = GetScopeFromType(TD->getUnderlyingType());
+    D = GetScopeFromTypeQT(TD->getUnderlyingType());
 
   if (!D || !isa<CXXRecordDecl>(D))
     return;
 
   auto* CXXRD = dyn_cast<CXXRecordDecl>(D);
-  compat::SynthesizingCodeRAII RAII(&getInterp());
+  compat::SynthesizingCodeRAII RAII(&getInterp(Wrapper));
   if (CXXRD->hasDefinition())
     CXXRD = CXXRD->getDefinition();
-  getSema().ForceDeclarationOfImplicitMembers(CXXRD);
+  getSema(Wrapper).ForceDeclarationOfImplicitMembers(CXXRD);
   for (Decl* DI : CXXRD->decls()) {
     if (auto* MD = dyn_cast<DeclType>(DI))
       methods.push_back(MD);
@@ -979,21 +1085,30 @@ static void GetClassDecls(TCppScope_t klass,
       // Result is appended to the decls, i.e. CXXRD, iterator
       // non-shadowed decl will be push_back later
       // methods.push_back(Result);
-      getSema().findInheritingConstructor(SourceLocation(), CXXCD, CUSD);
+      getSema(Wrapper).findInheritingConstructor(SourceLocation(), CXXCD, CUSD);
     }
   }
 }
 
-void GetClassMethods(TCppScope_t klass, std::vector<TCppFunction_t>& methods) {
-  GetClassDecls<CXXMethodDecl>(klass, methods);
+void CppInterpWrapper::GetClassMethods(TCppScope_t klass,
+                     CppCallback<void(const TCppFunction_t*, size_t)> callback) {
+  if (!callback)
+    return;
+  std::vector<TCppFunction_t> methods;
+  GetClassDecls<CXXMethodDecl>(klass, methods, *this);
+  callback(methods.data(), methods.size());
 }
 
-void GetFunctionTemplatedDecls(TCppScope_t klass,
-                               std::vector<TCppFunction_t>& methods) {
-  GetClassDecls<FunctionTemplateDecl>(klass, methods);
+void CppInterpWrapper::GetFunctionTemplatedDecls(TCppScope_t klass,
+                              CppCallback<void(const TCppFunction_t*, size_t)> callback) {
+  if (!callback)
+    return;
+  std::vector<TCppFunction_t> methods;
+  GetClassDecls<FunctionTemplateDecl>(klass, methods, *this);
+  callback(methods.data(), methods.size());
 }
 
-bool HasDefaultConstructor(TCppScope_t scope) {
+bool CppInterpWrapper::HasDefaultConstructor(TCppScope_t scope) {
   auto* D = (clang::Decl*)scope;
 
   if (auto* CXXRD = llvm::dyn_cast_or_null<CXXRecordDecl>(D))
@@ -1002,56 +1117,62 @@ bool HasDefaultConstructor(TCppScope_t scope) {
   return false;
 }
 
-TCppFunction_t GetDefaultConstructor(compat::Interpreter& interp,
-                                     TCppScope_t scope) {
-  if (!HasDefaultConstructor(scope))
+TCppFunction_t LookupDefaultConstructor(compat::Interpreter& interp,
+                                        TCppScope_t scope) {
+  auto* D = (clang::Decl*)scope;
+  auto* CXXRD = llvm::dyn_cast_or_null<CXXRecordDecl>(D);
+  if (!CXXRD || !CXXRD->hasDefaultConstructor())
     return nullptr;
-
-  auto* CXXRD = (clang::CXXRecordDecl*)scope;
-  compat::SynthesizingCodeRAII RAII(&getInterp());
+  compat::SynthesizingCodeRAII RAII(&interp);
   return interp.getCI()->getSema().LookupDefaultConstructor(CXXRD);
 }
 
-TCppFunction_t GetDefaultConstructor(TCppScope_t scope) {
-  return GetDefaultConstructor(getInterp(), scope);
+TCppFunction_t CppInterpWrapper::GetDefaultConstructor(TCppScope_t scope) {
+  return LookupDefaultConstructor(getInterp(*this), scope);
 }
 
-TCppFunction_t GetDestructor(TCppScope_t scope) {
+TCppFunction_t CppInterpWrapper::GetDestructor(TCppScope_t scope) {
   auto* D = (clang::Decl*)scope;
 
   if (auto* CXXRD = llvm::dyn_cast_or_null<CXXRecordDecl>(D)) {
-    getSema().ForceDeclarationOfImplicitMembers(CXXRD);
+    getSema(*this).ForceDeclarationOfImplicitMembers(CXXRD);
     return CXXRD->getDestructor();
   }
 
   return 0;
 }
 
-void DumpScope(TCppScope_t scope) {
+void CppInterpWrapper::DumpScope(TCppScope_t scope) {
   auto* D = (clang::Decl*)scope;
   D->dump();
 }
 
-std::vector<TCppFunction_t> GetFunctionsUsingName(TCppScope_t scope,
-                                                  const std::string& name) {
+void CppInterpWrapper::GetFunctionsUsingName(TCppScope_t scope, const char* name,
+                          CppCallback<void(const TCppFunction_t*, size_t)> callback) {
+  if (!callback)
+    return;
+
   auto* D = (Decl*)scope;
 
-  if (!scope || name.empty())
-    return {};
+  if (!scope || !name || !name[0]) {
+    callback(nullptr, 0);
+    return;
+  }
 
-  D = GetUnderlyingScope(D);
+  D = GetUnderlyingScopeDecl(D);
 
   std::vector<TCppFunction_t> funcs;
-  llvm::StringRef Name(name);
-  auto& S = getSema();
-  DeclarationName DName = &getASTContext().Idents.get(name);
+  auto& S = getSema(*this);
+  DeclarationName DName = &getASTContext(*this).Idents.get(name);
   clang::LookupResult R(S, DName, SourceLocation(), Sema::LookupOrdinaryName,
                         RedeclarationKind::ForVisibleRedeclaration);
 
   CppInternal::utils::Lookup::Named(&S, R, Decl::castToDeclContext(D));
 
-  if (R.empty())
-    return funcs;
+  if (R.empty()) {
+    callback(nullptr, 0);
+    return;
+  }
 
   R.resolveKind();
 
@@ -1059,10 +1180,10 @@ std::vector<TCppFunction_t> GetFunctionsUsingName(TCppScope_t scope,
     if (llvm::isa<FunctionDecl>(Found))
       funcs.push_back(Found);
 
-  return funcs;
+  callback(funcs.data(), funcs.size());
 }
 
-TCppType_t GetFunctionReturnType(TCppFunction_t func) {
+TCppType_t CppInterpWrapper::GetFunctionReturnType(TCppFunction_t func) {
   auto* D = (clang::Decl*)func;
   if (auto* FD = llvm::dyn_cast_or_null<clang::FunctionDecl>(D)) {
     QualType Type = FD->getReturnType();
@@ -1076,7 +1197,7 @@ TCppType_t GetFunctionReturnType(TCppFunction_t func) {
       }
 
       if (needInstantiation) {
-        InstantiateFunctionDefinition(FD);
+        InstantiateFunctionDefinition(FD, *this);
       }
       Type = FD->getReturnType();
     }
@@ -1089,7 +1210,7 @@ TCppType_t GetFunctionReturnType(TCppFunction_t func) {
   return 0;
 }
 
-TCppIndex_t GetFunctionNumArgs(TCppFunction_t func) {
+TCppIndex_t CppInterpWrapper::GetFunctionNumArgs(TCppFunction_t func) {
   auto* D = (clang::Decl*)func;
   if (auto* FD = llvm::dyn_cast_or_null<FunctionDecl>(D))
     return FD->getNumParams();
@@ -1100,7 +1221,7 @@ TCppIndex_t GetFunctionNumArgs(TCppFunction_t func) {
   return 0;
 }
 
-TCppIndex_t GetFunctionRequiredArgs(TCppConstFunction_t func) {
+TCppIndex_t CppInterpWrapper::GetFunctionRequiredArgs(TCppConstFunction_t func) {
   const auto* D = static_cast<const clang::Decl*>(func);
   if (auto* FD = llvm::dyn_cast_or_null<FunctionDecl>(D))
     return FD->getMinRequiredArguments();
@@ -1111,7 +1232,7 @@ TCppIndex_t GetFunctionRequiredArgs(TCppConstFunction_t func) {
   return 0;
 }
 
-TCppType_t GetFunctionArgType(TCppFunction_t func, TCppIndex_t iarg) {
+TCppType_t CppInterpWrapper::GetFunctionArgType(TCppFunction_t func, TCppIndex_t iarg) {
   auto* D = (clang::Decl*)func;
 
   if (auto* FD = llvm::dyn_cast_or_null<clang::FunctionDecl>(D)) {
@@ -1124,7 +1245,7 @@ TCppType_t GetFunctionArgType(TCppFunction_t func, TCppIndex_t iarg) {
   return 0;
 }
 
-std::string GetFunctionSignature(TCppFunction_t func) {
+static std::string GetFunctionSignatureImpl(TCppFunction_t func, CppInterpWrapper& Wrapper) {
   if (!func)
     return "<unknown>";
 
@@ -1140,7 +1261,7 @@ std::string GetFunctionSignature(TCppFunction_t func) {
 
   std::string Signature;
   raw_string_ostream SS(Signature);
-  PrintingPolicy Policy = getASTContext().getPrintingPolicy();
+  PrintingPolicy Policy = getASTContext(Wrapper).getPrintingPolicy();
   // Skip printing the body
   Policy.TerseOutput = true;
   Policy.FullyQualifiedName = true;
@@ -1148,6 +1269,11 @@ std::string GetFunctionSignature(TCppFunction_t func) {
   FD->print(SS, Policy);
   SS.flush();
   return Signature;
+}
+
+void CppInterpWrapper::GetFunctionSignature(TCppFunction_t func, CppCallback<void(const char*)> callback) {
+  if (callback)
+    callback(GetFunctionSignatureImpl(func, *this).c_str());
 }
 
 // Internal functions that are not needed outside the library are
@@ -1171,13 +1297,13 @@ bool IsTemplateInstantiationOrSpecialization(Decl* D) {
 }
 } // namespace
 
-bool IsFunctionDeleted(TCppConstFunction_t function) {
+bool CppInterpWrapper::IsFunctionDeleted(TCppConstFunction_t function) {
   const auto* FD =
       cast<const FunctionDecl>(static_cast<const clang::Decl*>(function));
   return FD->isDeleted();
 }
 
-bool IsTemplatedFunction(TCppFunction_t func) {
+bool CppInterpWrapper::IsTemplatedFunction(TCppFunction_t func) {
   auto* D = (Decl*)func;
   return IsTemplatedFunction(D) || IsTemplateInstantiationOrSpecialization(D);
 }
@@ -1185,14 +1311,17 @@ bool IsTemplatedFunction(TCppFunction_t func) {
 // FIXME: This lookup is broken, and should no longer be used in favour of
 // `GetClassTemplatedMethods` If the candidate set returned is =1, that means
 // the template function exists and >1 means overloads
-bool ExistsFunctionTemplate(const std::string& name, TCppScope_t parent) {
+bool CppInterpWrapper::ExistsFunctionTemplate(const char* name, TCppScope_t parent) {
+  if (!name)
+    return false;
+
   DeclContext* Within = 0;
   if (parent) {
     auto* D = (Decl*)parent;
     Within = llvm::dyn_cast<DeclContext>(D);
   }
 
-  auto* ND = CppInternal::utils::Lookup::Named(&getSema(), name, Within);
+  auto* ND = CppInternal::utils::Lookup::Named(&getSema(*this), name, Within);
 
   if ((intptr_t)ND == (intptr_t)0)
     return false;
@@ -1205,35 +1334,48 @@ bool ExistsFunctionTemplate(const std::string& name, TCppScope_t parent) {
   return true;
 }
 
-// Looks up all constructors in the current DeclContext
-void LookupConstructors(const std::string& name, TCppScope_t parent,
-                        std::vector<TCppFunction_t>& funcs) {
+static void LookupConstructorsImpl(const char* name, TCppScope_t parent,
+                                  std::vector<TCppFunction_t>& funcs,
+                                  CppInterpWrapper& Wrapper) {
   auto* D = (Decl*)parent;
 
   if (auto* CXXRD = llvm::dyn_cast_or_null<CXXRecordDecl>(D)) {
-    getSema().ForceDeclarationOfImplicitMembers(CXXRD);
-    DeclContextLookupResult Result = getSema().LookupConstructors(CXXRD);
+    getSema(Wrapper).ForceDeclarationOfImplicitMembers(CXXRD);
+    DeclContextLookupResult Result = getSema(Wrapper).LookupConstructors(CXXRD);
     // Obtaining all constructors when we intend to lookup a method under a
     // scope can lead to crashes. We avoid that by accumulating constructors
     // only if the Decl matches the lookup name.
     for (auto* i : Result)
-      if (GetName(i) == name)
+      if (GetNameImpl((TCppScope_t)i) == name)
         funcs.push_back(i);
   }
 }
 
-bool GetClassTemplatedMethods(const std::string& name, TCppScope_t parent,
-                              std::vector<TCppFunction_t>& funcs) {
-  auto* D = (Decl*)parent;
-  if (!D && name.empty())
+void CppInterpWrapper::LookupConstructors(const char* name, TCppScope_t parent,
+                        CppCallback<void(const TCppFunction_t*, size_t)> callback) {
+  if (!callback)
+    return;
+  std::vector<TCppFunction_t> funcs;
+  LookupConstructorsImpl(name, parent, funcs, *this);
+  callback(funcs.data(), funcs.size());
+}
+
+bool CppInterpWrapper::GetClassTemplatedMethods(const char* name, TCppScope_t parent,
+                             CppCallback<void(const TCppFunction_t*, size_t)> callback) {
+  if (!callback)
     return false;
 
-  // Accumulate constructors
-  LookupConstructors(name, parent, funcs);
-  auto& S = getSema();
-  D = GetUnderlyingScope(D);
-  llvm::StringRef Name(name);
-  DeclarationName DName = &getASTContext().Idents.get(name);
+  auto* D = (Decl*)parent;
+  if (!D && (!name || !name[0]))
+    return false;
+
+  std::vector<TCppFunction_t> funcs;
+
+  LookupConstructorsImpl(name, parent, funcs, *this);
+
+  D = GetUnderlyingScopeDecl(D);
+  auto& S = getSema(*this);
+  DeclarationName DName = &getASTContext(*this).Idents.get(name);
   clang::LookupResult R(S, DName, SourceLocation(), Sema::LookupOrdinaryName,
                         RedeclarationKind::ForVisibleRedeclaration);
   auto* DC = clang::Decl::castToDeclContext(D);
@@ -1254,25 +1396,22 @@ bool GetClassTemplatedMethods(const std::string& name, TCppScope_t parent,
         funcs.push_back(Found);
   }
 
-  // TODO: Handle ambiguously found LookupResult
-  // else if (R.getResultKind() == clang::LookupResult::Ambiguous) {
-  //  auto kind = R.getAmbiguityKind();
-  //  ...
-  //  Produce a diagnostic describing the ambiguity that resulted
-  //  from name lookup as done in Sema::DiagnoseAmbiguousLookup
-  //
+  callback(funcs.data(), funcs.size());
   return !funcs.empty();
 }
 
 // Adapted from inner workings of Sema::BuildCallExpr
 TCppFunction_t
-BestOverloadFunctionMatch(const std::vector<TCppFunction_t>& candidates,
-                          const std::vector<TemplateArgInfo>& explicit_types,
-                          const std::vector<TemplateArgInfo>& arg_types) {
-  auto& S = getSema();
+CppInterpWrapper::BestOverloadFunctionMatch(const TCppFunction_t* candidates,
+                          size_t candidates_size,
+                          const TemplateArgInfo* explicit_types,
+                          size_t explicit_types_size,
+                          const TemplateArgInfo* arg_types,
+                          size_t arg_types_size) {
+  auto& S = getSema(*this);
   auto& C = S.getASTContext();
 
-  compat::SynthesizingCodeRAII RAII(&getInterp());
+  compat::SynthesizingCodeRAII RAII(&getInterp(*this));
 
   // The overload resolution interfaces in Sema require a list of expressions.
   // However, unlike handwritten C++, we do not always have a expression.
@@ -1282,11 +1421,11 @@ BestOverloadFunctionMatch(const std::vector<TCppFunction_t>& candidates,
   struct WrapperExpr : public OpaqueValueExpr {
     WrapperExpr() : OpaqueValueExpr(clang::Stmt::EmptyShell()) {}
   };
-  auto* Exprs = new WrapperExpr[arg_types.size()];
+  auto* Exprs = new WrapperExpr[arg_types_size];
   llvm::SmallVector<Expr*> Args;
-  Args.reserve(arg_types.size());
-  size_t idx = 0;
-  for (auto i : arg_types) {
+  Args.reserve(arg_types_size);
+  for (size_t idx = 0; idx < arg_types_size; ++idx) {
+    const auto& i = arg_types[idx];
     QualType Type = QualType::getFromOpaquePtr(i.m_Type);
     // XValue is an object that can be "moved" whereas PRValue is temporary
     // value. This enables overloads that require the object to be moved
@@ -1297,13 +1436,13 @@ BestOverloadFunctionMatch(const std::vector<TCppFunction_t>& candidates,
     new (&Exprs[idx]) OpaqueValueExpr(SourceLocation::getFromRawEncoding(1),
                                       Type.getNonReferenceType(), ExprKind);
     Args.push_back(&Exprs[idx]);
-    ++idx;
   }
 
   // Create a list of template arguments.
   llvm::SmallVector<TemplateArgument> TemplateArgs;
-  TemplateArgs.reserve(explicit_types.size());
-  for (auto explicit_type : explicit_types) {
+  TemplateArgs.reserve(explicit_types_size);
+  for (size_t idx = 0; idx < explicit_types_size; ++idx) {
+    const auto& explicit_type = explicit_types[idx];
     QualType ArgTy = QualType::getFromOpaquePtr(explicit_type.m_Type);
     if (explicit_type.m_IntegralValue) {
       // We have a non-type template parameter. Create an integral value from
@@ -1324,8 +1463,8 @@ BestOverloadFunctionMatch(const std::vector<TCppFunction_t>& candidates,
   OverloadCandidateSet Overloads(
       SourceLocation(), OverloadCandidateSet::CandidateSetKind::CSK_Normal);
 
-  for (void* i : candidates) {
-    Decl* D = static_cast<Decl*>(i);
+  for (size_t idx = 0; idx < candidates_size; ++idx) {
+    Decl* D = static_cast<Decl*>(candidates[idx]);
     if (auto* FD = dyn_cast<FunctionDecl>(D)) {
       S.AddOverloadCandidate(FD, DeclAccessPair::make(FD, FD->getAccess()),
                              Args, Overloads);
@@ -1360,36 +1499,36 @@ bool CheckMethodAccess(TCppFunction_t method, AccessSpecifier AS) {
   return false;
 }
 
-bool IsMethod(TCppConstFunction_t method) {
+bool CppInterpWrapper::IsMethod(TCppConstFunction_t method) {
   return dyn_cast_or_null<CXXMethodDecl>(
       static_cast<const clang::Decl*>(method));
 }
 
-bool IsPublicMethod(TCppFunction_t method) {
+bool CppInterpWrapper::IsPublicMethod(TCppFunction_t method) {
   return CheckMethodAccess(method, AccessSpecifier::AS_public);
 }
 
-bool IsProtectedMethod(TCppFunction_t method) {
+bool CppInterpWrapper::IsProtectedMethod(TCppFunction_t method) {
   return CheckMethodAccess(method, AccessSpecifier::AS_protected);
 }
 
-bool IsPrivateMethod(TCppFunction_t method) {
+bool CppInterpWrapper::IsPrivateMethod(TCppFunction_t method) {
   return CheckMethodAccess(method, AccessSpecifier::AS_private);
 }
 
-bool IsConstructor(TCppConstFunction_t method) {
+bool CppInterpWrapper::IsConstructor(TCppConstFunction_t method) {
   const auto* D = static_cast<const Decl*>(method);
   if (const auto* FTD = dyn_cast<FunctionTemplateDecl>(D))
     return IsConstructor(FTD->getTemplatedDecl());
   return llvm::isa_and_nonnull<CXXConstructorDecl>(D);
 }
 
-bool IsDestructor(TCppConstFunction_t method) {
+bool CppInterpWrapper::IsDestructor(TCppConstFunction_t method) {
   const auto* D = static_cast<const Decl*>(method);
   return llvm::isa_and_nonnull<CXXDestructorDecl>(D);
 }
 
-bool IsStaticMethod(TCppConstFunction_t method) {
+bool CppInterpWrapper::IsStaticMethod(TCppConstFunction_t method) {
   const auto* D = static_cast<const Decl*>(method);
   if (auto* CXXMD = llvm::dyn_cast_or_null<CXXMethodDecl>(D)) {
     return CXXMD->isStatic();
@@ -1398,7 +1537,7 @@ bool IsStaticMethod(TCppConstFunction_t method) {
   return false;
 }
 
-bool IsExplicit(TCppConstFunction_t method) {
+bool CppInterpWrapper::IsExplicit(TCppConstFunction_t method) {
   if (!method)
     return false;
 
@@ -1419,8 +1558,8 @@ bool IsExplicit(TCppConstFunction_t method) {
   return false;
 }
 
-TCppFuncAddr_t GetFunctionAddress(const char* mangled_name) {
-  auto& I = getInterp();
+TCppFuncAddr_t CppInterpWrapper::GetFunctionAddress(const char* mangled_name) {
+  auto& I = getInterp(*this);
   auto FDAorErr = compat::getSymbolAddress(I, mangled_name);
   if (llvm::Error Err = FDAorErr.takeError())
     llvm::consumeError(std::move(Err)); // nullptr if missing
@@ -1430,9 +1569,9 @@ TCppFuncAddr_t GetFunctionAddress(const char* mangled_name) {
   return nullptr;
 }
 
-static TCppFuncAddr_t GetFunctionAddress(const FunctionDecl* FD) {
-  const auto get_mangled_name = [](const FunctionDecl* FD) {
-    auto MangleCtxt = getASTContext().createMangleContext();
+static TCppFuncAddr_t GetFunctionAddressFD(const FunctionDecl* FD, CppInterpWrapper& Wrapper) {
+  const auto get_mangled_name = [&Wrapper](const FunctionDecl* FD) {
+    auto MangleCtxt = getASTContext(Wrapper).createMangleContext();
 
     if (!MangleCtxt->shouldMangleDeclName(FD)) {
       return FD->getNameInfo().getName().getAsString();
@@ -1451,27 +1590,27 @@ static TCppFuncAddr_t GetFunctionAddress(const FunctionDecl* FD) {
 
   // Constructor and Destructors needs to be handled differently
   if (!llvm::isa<CXXConstructorDecl>(FD) && !llvm::isa<CXXDestructorDecl>(FD))
-    return GetFunctionAddress(get_mangled_name(FD).c_str());
+    return Wrapper.GetFunctionAddress(get_mangled_name(FD).c_str());
 
   return 0;
 }
 
-TCppFuncAddr_t GetFunctionAddress(TCppFunction_t method) {
+TCppFuncAddr_t CppInterpWrapper::GetFunctionAddress(TCppFunction_t method) {
   auto* D = static_cast<Decl*>(method);
   if (auto* FD = llvm::dyn_cast_or_null<FunctionDecl>(D)) {
     if ((IsTemplateInstantiationOrSpecialization(FD) ||
          FD->getTemplatedKind() == FunctionDecl::TK_MemberSpecialization) &&
         !FD->getDefinition())
-      InstantiateFunctionDefinition(D);
-    ASTContext& C = getASTContext();
+      InstantiateFunctionDefinition(D, *this);
+    ASTContext& C = getASTContext(*this);
     if (isDiscardableGVALinkage(C.GetGVALinkageForFunction(FD)))
-      ForceCodeGen(FD, getInterp());
-    return GetFunctionAddress(FD);
+      ForceCodeGen(FD, getInterp(*this));
+    return GetFunctionAddressFD(FD, *this);
   }
   return nullptr;
 }
 
-bool IsVirtualMethod(TCppFunction_t method) {
+bool CppInterpWrapper::IsVirtualMethod(TCppFunction_t method) {
   auto* D = (Decl*)method;
   if (auto* CXXMD = llvm::dyn_cast_or_null<CXXMethodDecl>(D)) {
     return CXXMD->isVirtual();
@@ -1480,11 +1619,16 @@ bool IsVirtualMethod(TCppFunction_t method) {
   return false;
 }
 
-void GetDatamembers(TCppScope_t scope, std::vector<TCppScope_t>& datamembers) {
+void CppInterpWrapper::GetDatamembers(TCppScope_t scope,
+                    CppCallback<void(const TCppScope_t*, size_t)> callback) {
+  if (!callback)
+    return;
+
+  std::vector<TCppScope_t> datamembers;
   auto* D = (Decl*)scope;
 
   if (auto* CXXRD = llvm::dyn_cast_or_null<CXXRecordDecl>(D)) {
-    getSema().ForceDeclarationOfImplicitMembers(CXXRD);
+    getSema(*this).ForceDeclarationOfImplicitMembers(CXXRD);
     if (CXXRD->hasDefinition())
       CXXRD = CXXRD->getDefinition();
 
@@ -1519,18 +1663,26 @@ void GetDatamembers(TCppScope_t scope, std::vector<TCppScope_t>& datamembers) {
       stack_begin.back()++;
     }
   }
+  callback(datamembers.data(), datamembers.size());
 }
 
-void GetStaticDatamembers(TCppScope_t scope,
-                          std::vector<TCppScope_t>& datamembers) {
-  GetClassDecls<VarDecl>(scope, datamembers);
+void CppInterpWrapper::GetStaticDatamembers(TCppScope_t scope,
+                          CppCallback<void(const TCppScope_t*, size_t)> callback) {
+  if (!callback)
+    return;
+  std::vector<TCppScope_t> datamembers;
+  GetClassDecls<VarDecl>(scope, datamembers, *this);
+  callback(datamembers.data(), datamembers.size());
 }
 
-void GetEnumConstantDatamembers(TCppScope_t scope,
-                                std::vector<TCppScope_t>& datamembers,
+void CppInterpWrapper::GetEnumConstantDatamembers(TCppScope_t scope,
+                                CppCallback<void(const TCppScope_t*, size_t)> callback,
                                 bool include_enum_class) {
+  if (!callback)
+    return;
+  std::vector<TCppScope_t> datamembers;
   std::vector<TCppScope_t> EDs;
-  GetClassDecls<EnumDecl>(scope, EDs);
+  GetClassDecls<EnumDecl>(scope, EDs, *this);
   for (TCppScope_t i : EDs) {
     auto* ED = static_cast<EnumDecl*>(i);
 
@@ -1541,16 +1693,20 @@ void GetEnumConstantDatamembers(TCppScope_t scope,
     std::copy(ED->enumerator_begin(), ED->enumerator_end(),
               std::back_inserter(datamembers));
   }
+  callback(datamembers.data(), datamembers.size());
 }
 
-TCppScope_t LookupDatamember(const std::string& name, TCppScope_t parent) {
+TCppScope_t CppInterpWrapper::LookupDatamember(const char* name, TCppScope_t parent) {
+  if (!name)
+    return 0;
+
   clang::DeclContext* Within = 0;
   if (parent) {
     auto* D = (clang::Decl*)parent;
     Within = llvm::dyn_cast<clang::DeclContext>(D);
   }
 
-  auto* ND = CppInternal::utils::Lookup::Named(&getSema(), name, Within);
+  auto* ND = CppInternal::utils::Lookup::Named(&getSema(*this), name, Within);
   if (ND && ND != (clang::NamedDecl*)-1) {
     if (llvm::isa_and_nonnull<clang::FieldDecl>(ND)) {
       return (TCppScope_t)ND;
@@ -1560,7 +1716,7 @@ TCppScope_t LookupDatamember(const std::string& name, TCppScope_t parent) {
   return 0;
 }
 
-bool IsLambdaClass(TCppType_t type) {
+bool CppInterpWrapper::IsLambdaClass(TCppType_t type) {
   QualType QT = QualType::getFromOpaquePtr(type);
   if (auto* CXXRD = QT->getAsCXXRecordDecl()) {
     return CXXRD->isLambda();
@@ -1568,7 +1724,7 @@ bool IsLambdaClass(TCppType_t type) {
   return false;
 }
 
-TCppType_t GetVariableType(TCppScope_t var) {
+TCppType_t CppInterpWrapper::GetVariableType(TCppScope_t var) {
   auto* D = static_cast<Decl*>(var);
 
   if (auto DD = llvm::dyn_cast_or_null<DeclaratorDecl>(D)) {
@@ -1590,8 +1746,8 @@ TCppType_t GetVariableType(TCppScope_t var) {
   return 0;
 }
 
-intptr_t GetVariableOffset(compat::Interpreter& I, Decl* D,
-                           CXXRecordDecl* BaseCXXRD) {
+intptr_t GetVariableOffsetImpl(compat::Interpreter& I, CppInterpWrapper& Wrapper,
+                              Decl* D, CXXRecordDecl* BaseCXXRD) {
   if (!D)
     return 0;
 
@@ -1628,10 +1784,10 @@ intptr_t GetVariableOffset(compat::Interpreter& I, Decl* D,
       while (!stack.empty()) {
         CXXRecordDecl* RD = stack.back();
         stack.pop_back();
-        size_t num_bases = GetNumBases(RD);
+        size_t num_bases = Wrapper.GetNumBases(RD);
         bool flag = false;
         for (size_t i = 0; i < num_bases; i++) {
-          auto* CRD = static_cast<CXXRecordDecl*>(GetBaseClass(RD, i));
+          auto* CRD = static_cast<CXXRecordDecl*>(Wrapper.GetBaseClass(RD, i));
           direction[CRD] = RD;
           if (CRD == FieldParentRecordDecl) {
             flag = true;
@@ -1669,8 +1825,8 @@ intptr_t GetVariableOffset(compat::Interpreter& I, Decl* D,
       address = I.getAddressOfGlobal(GD);
     if (!address) {
       if (!VD->hasInit()) {
-        compat::SynthesizingCodeRAII RAII(&getInterp());
-        getSema().InstantiateVariableDefinition(SourceLocation(), VD);
+        compat::SynthesizingCodeRAII RAII(&I);
+        I.getCI()->getSema().InstantiateVariableDefinition(SourceLocation(), VD);
         VD = VD->getDefinition();
       }
       if (VD->hasInit() &&
@@ -1699,10 +1855,10 @@ intptr_t GetVariableOffset(compat::Interpreter& I, Decl* D,
   return 0;
 }
 
-intptr_t GetVariableOffset(TCppScope_t var, TCppScope_t parent) {
+intptr_t CppInterpWrapper::GetVariableOffset(TCppScope_t var, TCppScope_t parent) {
   auto* D = static_cast<Decl*>(var);
   auto* RD = llvm::dyn_cast_or_null<CXXRecordDecl>(static_cast<Decl*>(parent));
-  return GetVariableOffset(getInterp(), D, RD);
+  return GetVariableOffsetImpl(getInterp(*this), *this, D, RD);
 }
 
 // Check if the Access Specifier of the variable matches the provided value.
@@ -1711,19 +1867,19 @@ bool CheckVariableAccess(TCppScope_t var, AccessSpecifier AS) {
   return D->getAccess() == AS;
 }
 
-bool IsPublicVariable(TCppScope_t var) {
+bool CppInterpWrapper::IsPublicVariable(TCppScope_t var) {
   return CheckVariableAccess(var, AccessSpecifier::AS_public);
 }
 
-bool IsProtectedVariable(TCppScope_t var) {
+bool CppInterpWrapper::IsProtectedVariable(TCppScope_t var) {
   return CheckVariableAccess(var, AccessSpecifier::AS_protected);
 }
 
-bool IsPrivateVariable(TCppScope_t var) {
+bool CppInterpWrapper::IsPrivateVariable(TCppScope_t var) {
   return CheckVariableAccess(var, AccessSpecifier::AS_private);
 }
 
-bool IsStaticVariable(TCppScope_t var) {
+bool CppInterpWrapper::IsStaticVariable(TCppScope_t var) {
   auto* D = (Decl*)var;
   if (llvm::isa_and_nonnull<VarDecl>(D)) {
     return true;
@@ -1732,7 +1888,7 @@ bool IsStaticVariable(TCppScope_t var) {
   return false;
 }
 
-bool IsConstVariable(TCppScope_t var) {
+bool CppInterpWrapper::IsConstVariable(TCppScope_t var) {
   auto* D = (clang::Decl*)var;
 
   if (auto* VD = llvm::dyn_cast_or_null<ValueDecl>(D)) {
@@ -1742,38 +1898,38 @@ bool IsConstVariable(TCppScope_t var) {
   return false;
 }
 
-bool IsRecordType(TCppType_t type) {
+bool CppInterpWrapper::IsRecordType(TCppType_t type) {
   QualType QT = QualType::getFromOpaquePtr(type);
   return QT->isRecordType();
 }
 
-bool IsPODType(TCppType_t type) {
+bool CppInterpWrapper::IsPODType(TCppType_t type) {
   QualType QT = QualType::getFromOpaquePtr(type);
 
   if (QT.isNull())
     return false;
 
-  return QT.isPODType(getASTContext());
+  return QT.isPODType(getASTContext(*this));
 }
 
-bool IsPointerType(TCppType_t type) {
+bool CppInterpWrapper::IsPointerType(TCppType_t type) {
   QualType QT = QualType::getFromOpaquePtr(type);
   return QT->isPointerType();
 }
 
-TCppType_t GetPointeeType(TCppType_t type) {
+TCppType_t CppInterpWrapper::GetPointeeType(TCppType_t type) {
   if (!IsPointerType(type))
     return nullptr;
   QualType QT = QualType::getFromOpaquePtr(type);
   return QT->getPointeeType().getAsOpaquePtr();
 }
 
-bool IsReferenceType(TCppType_t type) {
+bool CppInterpWrapper::IsReferenceType(TCppType_t type) {
   QualType QT = QualType::getFromOpaquePtr(type);
   return QT->isReferenceType();
 }
 
-ValueKind GetValueKind(TCppType_t type) {
+ValueKind CppInterpWrapper::GetValueKind(TCppType_t type) {
   QualType QT = QualType::getFromOpaquePtr(type);
   if (QT->isRValueReferenceType())
     return ValueKind::RValue;
@@ -1782,26 +1938,26 @@ ValueKind GetValueKind(TCppType_t type) {
   return ValueKind::None;
 }
 
-TCppType_t GetPointerType(TCppType_t type) {
+TCppType_t CppInterpWrapper::GetPointerType(TCppType_t type) {
   QualType QT = QualType::getFromOpaquePtr(type);
-  return getASTContext().getPointerType(QT).getAsOpaquePtr();
+  return getASTContext(*this).getPointerType(QT).getAsOpaquePtr();
 }
 
-TCppType_t GetReferencedType(TCppType_t type, bool rvalue) {
+TCppType_t CppInterpWrapper::GetReferencedType(TCppType_t type, bool rvalue) {
   QualType QT = QualType::getFromOpaquePtr(type);
   if (rvalue)
-    return getASTContext().getRValueReferenceType(QT).getAsOpaquePtr();
-  return getASTContext().getLValueReferenceType(QT).getAsOpaquePtr();
+    return getASTContext(*this).getRValueReferenceType(QT).getAsOpaquePtr();
+  return getASTContext(*this).getLValueReferenceType(QT).getAsOpaquePtr();
 }
 
-TCppType_t GetNonReferenceType(TCppType_t type) {
+TCppType_t CppInterpWrapper::GetNonReferenceType(TCppType_t type) {
   if (!IsReferenceType(type))
     return nullptr;
   QualType QT = QualType::getFromOpaquePtr(type);
   return QT.getNonReferenceType().getAsOpaquePtr();
 }
 
-TCppType_t GetUnderlyingType(TCppType_t type) {
+TCppType_t CppInterpWrapper::GetUnderlyingType(TCppType_t type) {
   QualType QT = QualType::getFromOpaquePtr(type);
   QT = QT->getCanonicalTypeUnqualified();
 
@@ -1819,25 +1975,32 @@ TCppType_t GetUnderlyingType(TCppType_t type) {
   return QT.getAsOpaquePtr();
 }
 
-std::string GetTypeAsString(TCppType_t var) {
+static std::string GetTypeAsStringImpl(TCppType_t var) {
   QualType QT = QualType::getFromOpaquePtr(var);
   // FIXME: Get the default printing policy from the ASTContext.
   PrintingPolicy Policy((LangOptions()));
   Policy.Bool = true;               // Print bool instead of _Bool.
   Policy.SuppressTagKeyword = true; // Do not print `class std::string`.
+#if SUPPPRESS_ELABORATION_AVAILABLE
   Policy.SuppressElaboration = true;
+#endif
   Policy.FullyQualifiedName = true;
   return QT.getAsString(Policy);
 }
 
-TCppType_t GetCanonicalType(TCppType_t type) {
+void CppInterpWrapper::GetTypeAsString(TCppType_t type, CppCallback<void(const char*)> callback) {
+  if (callback)
+    callback(GetTypeAsStringImpl(type).c_str());
+}
+
+TCppType_t CppInterpWrapper::GetCanonicalType(TCppType_t type) {
   if (!type)
     return 0;
   QualType QT = QualType::getFromOpaquePtr(type);
   return QT.getCanonicalType().getAsOpaquePtr();
 }
 
-bool HasTypeQualifier(TCppType_t type, QualKind qual) {
+bool CppInterpWrapper::HasTypeQualifier(TCppType_t type, QualKind qual) {
   if (!type)
     return false;
 
@@ -1857,7 +2020,7 @@ bool HasTypeQualifier(TCppType_t type, QualKind qual) {
   return true;
 }
 
-TCppType_t RemoveTypeQualifier(TCppType_t type, QualKind qual) {
+TCppType_t CppInterpWrapper::RemoveTypeQualifier(TCppType_t type, QualKind qual) {
   if (!type)
     return type;
 
@@ -1871,7 +2034,7 @@ TCppType_t RemoveTypeQualifier(TCppType_t type, QualKind qual) {
   return QT.getAsOpaquePtr();
 }
 
-TCppType_t AddTypeQualifier(TCppType_t type, QualKind qual) {
+TCppType_t CppInterpWrapper::AddTypeQualifier(TCppType_t type, QualKind qual) {
   if (!type)
     return type;
 
@@ -1957,12 +2120,16 @@ static QualType findBuiltinType(llvm::StringRef typeName, ASTContext& Context) {
 }
 } // namespace
 
-TCppType_t GetType(const std::string& name) {
-  QualType builtin = findBuiltinType(name, getASTContext());
+TCppType_t CppInterpWrapper::GetType(const char* name) {
+  if (!name)
+    return (TCppType_t)0;
+
+  std::string name_str(name);
+  QualType builtin = findBuiltinType(name_str, getASTContext(*this));
   if (!builtin.isNull())
     return builtin.getAsOpaquePtr();
 
-  auto* D = (Decl*)GetNamed(name, /* Within= */ 0);
+  auto* D = (Decl*)GetNamed(name_str.c_str(), /* Within= */ 0);
   if (auto* TD = llvm::dyn_cast_or_null<TypeDecl>(D)) {
     return QualType(TD->getTypeForDecl(), 0).getAsOpaquePtr();
   }
@@ -1970,18 +2137,18 @@ TCppType_t GetType(const std::string& name) {
   return (TCppType_t)0;
 }
 
-TCppType_t GetComplexType(TCppType_t type) {
+TCppType_t CppInterpWrapper::GetComplexType(TCppType_t type) {
   QualType QT = QualType::getFromOpaquePtr(type);
 
-  return getASTContext().getComplexType(QT).getAsOpaquePtr();
+  return getASTContext(*this).getComplexType(QT).getAsOpaquePtr();
 }
 
-TCppType_t GetTypeFromScope(TCppScope_t klass) {
+TCppType_t CppInterpWrapper::GetTypeFromScope(TCppScope_t klass) {
   if (!klass)
     return 0;
 
   auto* D = (Decl*)klass;
-  ASTContext& C = getASTContext();
+  ASTContext& C = getASTContext(*this);
 
   if (ValueDecl* VD = dyn_cast<ValueDecl>(D))
     return VD->getType().getAsOpaquePtr();
@@ -2022,7 +2189,9 @@ void get_type_as_string(QualType QT, std::string& type_name, ASTContext& C,
   //       cling::utils::Transform::GetPartiallyDesugaredType()
   if (!QT->isTypedefNameType() || QT->isBuiltinType())
     QT = QT.getDesugaredType(C);
+#if SUPPPRESS_ELABORATION_AVAILABLE
   Policy.SuppressElaboration = true;
+#endif
   Policy.SuppressTagKeyword = !QT->isEnumeralType();
   Policy.FullyQualifiedName = true;
   Policy.UsePreferredNames = false;
@@ -2064,7 +2233,9 @@ void collect_type_info(const FunctionDecl* FD, QualType& QT,
   //
   ASTContext& C = FD->getASTContext();
   PrintingPolicy Policy(C.getPrintingPolicy());
+#if SUPPPRESS_ELABORATION_AVAILABLE
   Policy.SuppressElaboration = true;
+#endif
   refType = kNotReference;
   if (QT->isRecordType()) {
     if (forArgument) {
@@ -2209,7 +2380,7 @@ const DeclContext* get_non_transparent_decl_context(const FunctionDecl* FD) {
   return DC;
 }
 
-void make_narg_call(const FunctionDecl* FD, const std::string& return_type,
+void make_narg_call(compat::Interpreter& I, const FunctionDecl* FD, const std::string& return_type,
                     const unsigned N, std::ostringstream& typedefbuf,
                     std::ostringstream& callbuf, const std::string& class_name,
                     int indent_level) {
@@ -2293,7 +2464,9 @@ void make_narg_call(const FunctionDecl* FD, const std::string& return_type,
       PrintingPolicy PP = FD->getASTContext().getPrintingPolicy();
       PP.FullyQualifiedName = true;
       PP.SuppressUnwrittenScope = true;
+#if SUPPPRESS_ELABORATION_AVAILABLE
       PP.SuppressElaboration = true;
+#endif
       FD->getNameForDiagnostic(stream, PP,
                                /*Qualified=*/false);
       name = complete_name;
@@ -2372,10 +2545,11 @@ void make_narg_call(const FunctionDecl* FD, const std::string& return_type,
       // available, while there is a move constructor.
 
       // include utility header if not already included for std::move
-      DeclarationName DMove = &getASTContext().Idents.get("move");
-      auto result = getSema().getStdNamespace()->lookup(DMove);
+      ASTContext& MnAC = FD->getASTContext();
+      DeclarationName DMove = &MnAC.Idents.get("move");
+      auto result = I.getCI()->getSema().getStdNamespace()->lookup(DMove);
       if (result.empty())
-        Cpp::Declare("#include <utility>");
+        I.declare("#include <utility>");
 
       // move construction as needed for classes (note that this is implicit)
       callbuf << "std::move(*(" << type_name.c_str() << "*)args[" << i << "])";
@@ -2501,7 +2675,7 @@ void make_narg_call_with_return(compat::Interpreter& I, const FunctionDecl* FD,
     std::ostringstream typedefbuf;
     std::ostringstream callbuf;
     indent(callbuf, indent_level);
-    make_narg_call(FD, "void", N, typedefbuf, callbuf, class_name,
+    make_narg_call(I, FD, "void", N, typedefbuf, callbuf, class_name,
                    indent_level);
     callbuf << ";\n";
     indent(callbuf, indent_level);
@@ -2546,7 +2720,7 @@ void make_narg_call_with_return(compat::Interpreter& I, const FunctionDecl* FD,
       //
       //  Write the actual function call.
       //
-      make_narg_call(FD, type_name, N, typedefbuf, callbuf, class_name,
+      make_narg_call(I, FD, type_name, N, typedefbuf, callbuf, class_name,
                      indent_level);
       //
       //  End the placement new.
@@ -2570,7 +2744,7 @@ void make_narg_call_with_return(compat::Interpreter& I, const FunctionDecl* FD,
       std::ostringstream callbuf;
       indent(callbuf, indent_level);
       callbuf << "(void)(";
-      make_narg_call(FD, type_name, N, typedefbuf, callbuf, class_name,
+      make_narg_call(I, FD, type_name, N, typedefbuf, callbuf, class_name,
                      indent_level);
       callbuf << ");\n";
       indent(callbuf, indent_level);
@@ -2599,7 +2773,7 @@ int get_wrapper_code(compat::Interpreter& I, const FunctionDecl* FD,
   //
   bool needInstantiation = false;
   const FunctionDecl* Definition = 0;
-  compat::SynthesizingCodeRAII RAII(&getInterp());
+  compat::SynthesizingCodeRAII RAII(&I);
   if (!FD->isDefined(Definition)) {
     FunctionDecl::TemplatedKind TK = FD->getTemplatedKind();
     switch (TK) {
@@ -2717,7 +2891,7 @@ int get_wrapper_code(compat::Interpreter& I, const FunctionDecl* FD,
         //       header file.
         break;
       }
-      if (!GetFunctionAddress(FD)) {
+      if (!FD->isDefined()) {
         if (!Pattern->hasBody()) {
           llvm::errs() << "TClingCallFunc::make_wrapper"
                        << ":"
@@ -2815,7 +2989,12 @@ int get_wrapper_code(compat::Interpreter& I, const FunctionDecl* FD,
   }
   if (needInstantiation) {
     clang::FunctionDecl* FDmod = const_cast<clang::FunctionDecl*>(FD);
-    InstantiateFunctionDefinition(FDmod);
+    {
+      compat::SynthesizingCodeRAII InstRAII(&I);
+      I.getCI()->getSema().InstantiateFunctionDefinition(clang::SourceLocation(), FDmod,
+                                                        /*Recursive=*/true,
+                                                        /*DefinitionRequired=*/true);
+    }
 
     if (!FD->isDefined(Definition)) {
       llvm::errs() << "TClingCallFunc::make_wrapper"
@@ -2970,7 +3149,7 @@ int get_wrapper_code(compat::Interpreter& I, const FunctionDecl* FD,
          "__attribute__((annotate(\"__cling__ptrcheck(off)\")))\n"
          "extern \"C\" void ";
   buf << wrapper_name;
-  if (Cpp::IsConstructor(FD)) {
+  if (isa<CXXConstructorDecl>(FD)) {
     buf << "(void* ret, unsigned long nary, unsigned long nargs, void** args, "
            "void* is_arena)\n"
            "{\n";
@@ -3066,7 +3245,7 @@ static std::string PrepareStructorWrapper(const Decl* D,
 
   return wrapper_name;
 }
-
+static std::string get_dtor_wrapper_code(const Decl* D, std::string& wrapper_name);
 static JitCall::DestructorCall make_dtor_wrapper(compat::Interpreter& interp,
                                                  const Decl* D) {
   // Make a code string that follows this pattern:
@@ -3103,11 +3282,31 @@ static JitCall::DestructorCall make_dtor_wrapper(compat::Interpreter& interp,
   if (I != gDtorWrapperStore.end())
     return (JitCall::DestructorCall)I->second;
 
+  std::string wrapper_name;
+  std::string wrapper = get_dtor_wrapper_code(D, wrapper_name);
+
+  //   Compile the wrapper code.
   //
+  void* F = compile_wrapper(interp, wrapper_name, wrapper,
+                            /*withAccessControl=*/false);
+  if (F) {
+    gDtorWrapperStore.insert(std::make_pair(D, F));
+  } else {
+    llvm::errs() << "make_dtor_wrapper"
+                 << "Failed to compile\n"
+                 << "==== SOURCE BEGIN ====\n"
+                 << wrapper << "\n  ==== SOURCE END ====";
+  }
+  LLVM_DEBUG(dbgs() << "Compiled '" << (F ? "" : "un") << "successfully:\n"
+                    << wrapper << "'\n");
+  return (JitCall::DestructorCall)F;
+}
+
+static std::string get_dtor_wrapper_code(const Decl* D, std::string& wrapper_name) {
   //  Make the wrapper name.
   //
   std::string class_name;
-  std::string wrapper_name = PrepareStructorWrapper(D, "__dtor", class_name);
+  wrapper_name = PrepareStructorWrapper(D, "__dtor", class_name);
   //
   //  Write the wrapper code.
   //
@@ -3192,31 +3391,79 @@ static JitCall::DestructorCall make_dtor_wrapper(compat::Interpreter& interp,
   // End wrapper.
   --indent_level;
   buf << "}\n";
-  // Done.
-  std::string wrapper(buf.str());
-  // fprintf(stderr, "%s\n", wrapper.c_str());
-  //
-  //   Compile the wrapper code.
-  //
-  void* F = compile_wrapper(interp, wrapper_name, wrapper,
-                            /*withAccessControl=*/false);
-  if (F) {
-    gDtorWrapperStore.insert(std::make_pair(D, F));
-  } else {
-    llvm::errs() << "make_dtor_wrapper"
-                 << "Failed to compile\n"
-                 << "==== SOURCE BEGIN ====\n"
-                 << wrapper << "\n  ==== SOURCE END ====";
-  }
-  LLVM_DEBUG(dbgs() << "Compiled '" << (F ? "" : "un") << "successfully:\n"
-                    << wrapper << "'\n");
-  return (JitCall::DestructorCall)F;
+  return buf.str();
 }
 #undef DEBUG_TYPE
 } // namespace
   // End of JitCall Helper Functions
 
-CPPINTEROP_API JitCall MakeFunctionCallable(TInterp_t I,
+void CppInterpWrapper::MakeFunctionCallables(const TCppConstFunction_t* funcs, size_t size,
+                                         CppCallback<void(const JitCall*, size_t)> callback) {
+  if (!m_Interpreter || !funcs || size == 0) {
+    if (callback) callback(nullptr, 0);
+    return;
+  }
+
+  std::vector<JitCall> results;
+  results.reserve(size);
+
+  std::ostringstream combined_code;
+  struct PendingWrapper {
+    size_t index;
+    const Decl* D;
+    std::string name;
+    JitCall::Kind kind;
+  };
+  std::vector<PendingWrapper> pending;
+
+  results.resize(size);
+
+  for (size_t i = 0; i < size; ++i) {
+    const auto* D = static_cast<const clang::Decl*>(funcs[i]);
+    if (!D) continue;
+
+    std::string wrapper_name;
+    std::string wrapper_code;
+
+    if (const auto* Dtor = dyn_cast<CXXDestructorDecl>(D)) {
+        wrapper_code = get_dtor_wrapper_code(Dtor->getParent(), wrapper_name);
+        pending.push_back({i, D, wrapper_name, JitCall::kDestructorCall});
+        combined_code << wrapper_code << "\n";
+    } else if (const auto* Ctor = dyn_cast<CXXConstructorDecl>(D)) {
+        if (get_wrapper_code(*m_Interpreter, Ctor, wrapper_name, wrapper_code)) {
+            pending.push_back({i, D, wrapper_name, JitCall::kConstructorCall});
+            combined_code << wrapper_code << "\n";
+        }
+    } else if (const auto* FD = dyn_cast<FunctionDecl>(D)) {
+        if (get_wrapper_code(*m_Interpreter, FD, wrapper_name, wrapper_code)) {
+            pending.push_back({i, D, wrapper_name, JitCall::kGenericCall});
+            combined_code << wrapper_code << "\n";
+        }
+    }
+  }
+
+  if (!pending.empty()) {
+    std::string all_code = combined_code.str();
+    if (!m_Interpreter->ParseAndExecute(all_code)) {
+        for (const auto& p : pending) {
+            auto Addr = m_Interpreter->getSymbolAddress(p.name);
+            if (Addr) {
+                if (p.kind == JitCall::kGenericCall)
+                    results[p.index] = JitCall(p.kind, (JitCall::GenericCall)Addr->getValue(), (TCppConstFunction_t)p.D);
+                else if (p.kind == JitCall::kConstructorCall)
+                    results[p.index] = JitCall(p.kind, (JitCall::ConstructorCall)Addr->getValue(), (TCppConstFunction_t)p.D);
+                else if (p.kind == JitCall::kDestructorCall)
+                    results[p.index] = JitCall(p.kind, (JitCall::DestructorCall)Addr->getValue(), (TCppConstFunction_t)p.D);
+            }
+        }
+    }
+  }
+
+  if (callback)
+    callback(results.data(), results.size());
+}
+
+JitCall CppInterpWrapper::MakeFunctionCallable(TInterp_t I,
                                             TCppConstFunction_t func) {
   const auto* D = static_cast<const clang::Decl*>(func);
   if (!D)
@@ -3246,8 +3493,29 @@ CPPINTEROP_API JitCall MakeFunctionCallable(TInterp_t I,
   return {};
 }
 
-CPPINTEROP_API JitCall MakeFunctionCallable(TCppConstFunction_t func) {
-  return MakeFunctionCallable(&getInterp(), func);
+JitCall CppInterpWrapper::MakeFunctionCallable(TCppConstFunction_t func) {
+  return MakeFunctionCallable(&getInterp(*this), func);
+}
+
+// Free function versions (friend of JitCall, can access private ctors)
+JitCall MakeFunctionCallable(TInterp_t I, TCppConstFunction_t func) {
+  const auto* D = static_cast<const clang::Decl*>(func);
+  if (!D)
+    return {};
+  auto* interp = static_cast<compat::Interpreter*>(I);
+  if (const auto* Dtor = dyn_cast<CXXDestructorDecl>(D)) {
+    if (auto Wrapper = make_dtor_wrapper(*interp, Dtor->getParent()))
+      return {JitCall::kDestructorCall, Wrapper, Dtor};
+    return {};
+  }
+  if (const auto* Ctor = dyn_cast<CXXConstructorDecl>(D)) {
+    if (auto Wrapper = make_wrapper(*interp, cast<FunctionDecl>(D)))
+      return {JitCall::kConstructorCall, Wrapper, Ctor};
+    return {};
+  }
+  if (auto Wrapper = make_wrapper(*interp, cast<FunctionDecl>(D)))
+    return {JitCall::kGenericCall, Wrapper, cast<FunctionDecl>(D)};
+  return {};
 }
 
 namespace {
@@ -3330,8 +3598,25 @@ std::string ExtractArgument(const std::vector<const char*>& Args,
 }
 } // namespace
 
-TInterp_t CreateInterpreter(const std::vector<const char*>& Args /*={}*/,
-                            const std::vector<const char*>& GpuArgs /*={}*/) {
+static std::string DetectResourceDirImpl(const char* ClangBinaryName);
+bool CppInterpWrapper::CreateInterpreter(const char** Args /*=nullptr*/, int Argc /*=0*/,
+                          const char** GpuArgs /*=nullptr*/, int GpuArgc /*=0*/) {
+  std::vector<std::string> ArgsVec;
+  if (Args && Argc > 0) {
+    for (int i = 0; i < Argc; ++i)
+      ArgsVec.push_back(Args[i]);
+  }
+
+  std::vector<std::string> GpuArgsVec;
+  if (GpuArgs && GpuArgc > 0) {
+    for (int i = 0; i < GpuArgc; ++i)
+      GpuArgsVec.push_back(GpuArgs[i]);
+  }
+
+  std::vector<const char*> ArgsPtrs;
+  for (const auto& s : ArgsVec)
+    ArgsPtrs.push_back(s.c_str());
+
   std::string MainExecutableName = sys::fs::getMainExecutable(nullptr, nullptr);
   // In some systems, CppInterOp cannot manually detect the correct resource.
   // Then the -resource-dir passed by the user is assumed to be the correct
@@ -3339,13 +3624,13 @@ TInterp_t CreateInterpreter(const std::vector<const char*>& Args /*={}*/,
   // the resource-dir from the arguments is required because we set the
   // necessary library search location explicitly below. Because by default,
   // linker flags are ignored in repl (issue #748)
-  std::string ResourceDir = ExtractArgument(Args, "-resource-dir");
+  std::string ResourceDir = ExtractArgument(ArgsPtrs, "-resource-dir");
   if (ResourceDir.empty())
     ResourceDir = MakeResourcesPath();
   llvm::Triple T(llvm::sys::getProcessTriple());
   if ((!sys::fs::is_directory(ResourceDir)) &&
       (T.isOSDarwin() || T.isOSLinux()))
-    ResourceDir = DetectResourceDir();
+    ResourceDir = DetectResourceDirImpl("clang");
 
   std::vector<const char*> ClingArgv = {"-resource-dir", ResourceDir.c_str(),
                                         "-std=c++14"};
@@ -3354,20 +3639,23 @@ TInterp_t CreateInterpreter(const std::vector<const char*>& Args /*={}*/,
   // FIXME : Workaround Sema::PushDeclContext assert on windows
   ClingArgv.push_back("-fno-delayed-template-parsing");
 #endif
-  ClingArgv.insert(ClingArgv.end(), Args.begin(), Args.end());
+  ClingArgv.insert(ClingArgv.end(), ArgsPtrs.begin(), ArgsPtrs.end());
   // To keep the Interpreter creation interface between cling and clang-repl
   // to some extent compatible we should put Args and GpuArgs together. On the
   // receiving end we should check for -xcuda to know.
-  if (!GpuArgs.empty()) {
-    llvm::StringRef Arg0 = GpuArgs[0];
+  if (!GpuArgsVec.empty()) {
+    llvm::StringRef Arg0 = GpuArgsVec[0];
     Arg0 = Arg0.trim().ltrim('-');
     if (Arg0 != "cuda") {
       llvm::errs() << "[CreateInterpreter]: Make sure --cuda is passed as the"
                    << " first argument of the GpuArgs\n";
-      return nullptr;
+      return false;
     }
   }
-  ClingArgv.insert(ClingArgv.end(), GpuArgs.begin(), GpuArgs.end());
+  std::transform(GpuArgsVec.begin(), GpuArgsVec.end(),
+                 std::back_inserter(ClingArgv),
+                 [](const std::string& str) { return str.c_str(); });
+  // ClingArgv.insert(ClingArgv.end(), GpuArgsVec.begin(), GpuArgsVec.end());
 
   // Process externally passed arguments if present.
   std::vector<std::string> ExtraArgs;
@@ -3391,7 +3679,7 @@ TInterp_t CreateInterpreter(const std::vector<const char*>& Args /*={}*/,
       compat::Interpreter::create(static_cast<int>(ClingArgv.size()),
                                   ClingArgv.data(), nullptr, {}, nullptr, true);
   if (!Interp)
-    return nullptr;
+    return false;
   auto* I = Interp.release();
 #endif
 
@@ -3424,7 +3712,9 @@ TInterp_t CreateInterpreter(const std::vector<const char*>& Args /*={}*/,
     }  // namespace __internal_CppInterOp
   )");
 
-  sInterpreters->emplace_back(I, /*Owned=*/true);
+  // TODO: The interpreter is now managed by CppInterpWrapper.
+  // m_Interpreter should be initialized via constructor instead.
+  // For now, store pointer (requires m_Interpreter to be pointer type).
 
 // Define runtime symbols in the JIT dylib for clang-repl
 #if !defined(CPPINTEROP_USE_CLING) && !defined(EMSCRIPTEN)
@@ -3438,7 +3728,8 @@ TInterp_t CreateInterpreter(const std::vector<const char*>& Args /*={}*/,
 #else
   // obtain mangled name
   auto* D = static_cast<clang::Decl*>(
-      Cpp::GetNamed("__clang_Interpreter_SetValueWithAlloc"));
+      CppInternal::utils::Lookup::Named(&I->getSema(),
+          "__clang_Interpreter_SetValueWithAlloc", nullptr));
   if (auto* FD = llvm::dyn_cast<FunctionDecl>(D)) {
     auto GD = GlobalDecl(FD);
     std::string mangledName;
@@ -3453,59 +3744,28 @@ TInterp_t CreateInterpreter(const std::vector<const char*>& Args /*={}*/,
       *I, "__clang_Interpreter_SetValueNoAlloc",
       reinterpret_cast<uint64_t>(&__clang_Interpreter_SetValueNoAlloc));
 #endif
-  return I;
-}
-
-bool DeleteInterpreter(TInterp_t I /*=nullptr*/) {
-  if (!I) {
-    sInterpreters->pop_back();
-    return true;
-  }
-
-  auto found =
-      std::find_if(sInterpreters->begin(), sInterpreters->end(),
-                   [&I](const auto& Info) { return Info.Interpreter == I; });
-  if (found == sInterpreters->end())
-    return false; // failure
-
-  sInterpreters->erase(found);
+  m_Interpreter = I;
   return true;
 }
 
-bool ActivateInterpreter(TInterp_t I) {
-  if (!I)
-    return false;
-
-  auto found =
-      std::find_if(sInterpreters->begin(), sInterpreters->end(),
-                   [&I](const auto& Info) { return Info.Interpreter == I; });
-  if (found == sInterpreters->end())
-    return false;
-
-  if (std::next(found) != sInterpreters->end()) // if not already last element.
-    std::rotate(found, found + 1, sInterpreters->end());
-
-  return true; // success
+bool CppInterpWrapper::DeleteInterpreter() {
+  if (m_Interpreter) {
+    delete m_Interpreter;
+    m_Interpreter = nullptr;
+  }
+  return true;
 }
 
-TInterp_t GetInterpreter() {
-  if (sInterpreters->empty())
-    return nullptr;
-  return sInterpreters->back().Interpreter;
+void CppInterpWrapper::UseExternalInterpreter(TInterp_t I) {
+  if (I) m_Interpreter = static_cast<compat::Interpreter*>(I);
 }
 
-void UseExternalInterpreter(TInterp_t I) {
-  assert(sInterpreters->empty() && "sInterpreter already in use!");
-  sInterpreters->emplace_back(static_cast<compat::Interpreter*>(I),
-                              /*isOwned=*/false);
+void CppInterpWrapper::AddSearchPath(const char* dir, bool isUser, bool prepend) {
+  getInterp(*this).getDynamicLibraryManager()->addSearchPath(dir, isUser, prepend);
 }
 
-void AddSearchPath(const char* dir, bool isUser, bool prepend) {
-  getInterp().getDynamicLibraryManager()->addSearchPath(dir, isUser, prepend);
-}
-
-const char* GetResourceDir() {
-  return getInterp().getCI()->getHeaderSearchOpts().ResourceDir.c_str();
+const char* CppInterpWrapper::GetResourceDir() {
+  return getInterp(*this).getCI()->getHeaderSearchOpts().ResourceDir.c_str();
 }
 
 ///\returns 0 on success.
@@ -3537,7 +3797,7 @@ static bool exec(const char* cmd, std::vector<std::string>& outputs) {
   return true;
 }
 
-std::string DetectResourceDir(const char* ClangBinaryName /* = clang */) {
+static std::string DetectResourceDirImpl(const char* ClangBinaryName) {
   std::string cmd = std::string(ClangBinaryName) + " -print-resource-dir";
   std::vector<std::string> outs;
   exec(cmd.c_str(), outs);
@@ -3554,24 +3814,41 @@ std::string DetectResourceDir(const char* ClangBinaryName /* = clang */) {
   return detected_resource_dir;
 }
 
-void DetectSystemCompilerIncludePaths(std::vector<std::string>& Paths,
-                                      const char* CompilerName /*= "c++"*/) {
+void CppInterpWrapper::DetectResourceDir(CppCallback<void(const char*)> callback, const char* ClangBinaryName) {
+  if (callback)
+    callback(DetectResourceDirImpl(ClangBinaryName).c_str());
+}
+
+void CppInterpWrapper::DetectSystemCompilerIncludePaths(CppCallback<void(const char* const*, size_t)> callback,
+                                    const char* CompilerName) {
+  if (!callback)
+    return;
+  std::vector<std::string> Paths;
   std::string cmd = "LC_ALL=C ";
   cmd += CompilerName;
   cmd += " -xc++ -E -v /dev/null 2>&1 | sed -n -e '/^.include/,${' -e '/^ "
          "\\/.*/p' -e '}'";
-  std::vector<std::string> outs;
   exec(cmd.c_str(), Paths);
+
+  std::vector<const char*> PathPtrs;
+  for (const auto& s : Paths)
+    PathPtrs.push_back(s.c_str());
+  callback(PathPtrs.data(), PathPtrs.size());
 }
 
-void AddIncludePath(const char* dir) { getInterp().AddIncludePath(dir); }
+void CppInterpWrapper::AddIncludePath(const char* dir) { getInterp(*this).AddIncludePath(dir); }
 
-void GetIncludePaths(std::vector<std::string>& IncludePaths, bool withSystem,
-                     bool withFlags) {
+void CppInterpWrapper::GetIncludePaths(CppCallback<void(const char* const*, size_t)> callback,
+                    bool withSystem, bool withFlags) {
+  if (!callback)
+    return;
   llvm::SmallVector<std::string> paths(1);
-  getInterp().GetIncludePaths(paths, withSystem, withFlags);
-  for (auto& i : paths)
-    IncludePaths.push_back(i);
+  getInterp(*this).GetIncludePaths(paths, withSystem, withFlags);
+
+  std::vector<const char*> PathPtrs;
+  for (const auto& s : paths)
+    PathPtrs.push_back(s.c_str());
+  callback(PathPtrs.data(), PathPtrs.size());
 }
 
 namespace {
@@ -3591,7 +3868,7 @@ protected:
 };
 } // namespace
 
-int Declare(compat::Interpreter& I, const char* code, bool silent) {
+int DeclareImpl(compat::Interpreter& I, const char* code, bool silent) {
   if (silent) {
     clangSilent diagSuppr(I.getSema().getDiagnostics());
     return I.declare(code);
@@ -3600,13 +3877,13 @@ int Declare(compat::Interpreter& I, const char* code, bool silent) {
   return I.declare(code);
 }
 
-int Declare(const char* code, bool silent) {
-  return Declare(getInterp(), code, silent);
+int CppInterpWrapper::Declare(const char* code, bool silent) {
+  return DeclareImpl(getInterp(*this), code, silent);
 }
 
-int Process(const char* code) { return getInterp().process(code); }
+int CppInterpWrapper::Process(const char* code) { return getInterp(*this).process(code); }
 
-intptr_t Evaluate(const char* code, bool* HadError /*=nullptr*/) {
+intptr_t CppInterpWrapper::Evaluate(const char* code, bool* HadError /*=nullptr*/) {
 #ifdef CPPINTEROP_USE_CLING
   cling::Value V;
 #else
@@ -3616,7 +3893,7 @@ intptr_t Evaluate(const char* code, bool* HadError /*=nullptr*/) {
   if (HadError)
     *HadError = false;
 
-  auto res = getInterp().evaluate(code, V);
+  auto res = getInterp(*this).evaluate(code, V);
   if (res != 0) { // 0 is success
     if (HadError)
       *HadError = true;
@@ -3627,30 +3904,33 @@ intptr_t Evaluate(const char* code, bool* HadError /*=nullptr*/) {
   return compat::convertTo<intptr_t>(V);
 }
 
-std::string LookupLibrary(const char* lib_name) {
-  return getInterp().getDynamicLibraryManager()->lookupLibrary(lib_name);
+void CppInterpWrapper::LookupLibrary(const char* lib_name, CppCallback<void(const char*)> callback) {
+  if (callback)
+    callback(getInterp(*this).getDynamicLibraryManager()->lookupLibrary(lib_name).c_str());
 }
 
-bool LoadLibrary(const char* lib_stem, bool lookup) {
+bool CppInterpWrapper::LoadLibrary(const char* lib_stem, bool lookup) {
   compat::Interpreter::CompilationResult res =
-      getInterp().loadLibrary(lib_stem, lookup);
+      getInterp(*this).loadLibrary(lib_stem, lookup);
 
   return res == compat::Interpreter::kSuccess;
 }
 
-void UnloadLibrary(const char* lib_stem) {
-  getInterp().getDynamicLibraryManager()->unloadLibrary(lib_stem);
+void CppInterpWrapper::UnloadLibrary(const char* lib_stem) {
+  getInterp(*this).getDynamicLibraryManager()->unloadLibrary(lib_stem);
 }
 
-std::string SearchLibrariesForSymbol(const char* mangled_name,
-                                     bool search_system /*true*/) {
-  auto* DLM = getInterp().getDynamicLibraryManager();
-  return DLM->searchLibrariesForSymbol(mangled_name, search_system);
+void CppInterpWrapper::SearchLibrariesForSymbol(const char* mangled_name, bool search_system,
+                             CppCallback<void(const char*)> callback) {
+  if (callback) {
+    auto* DLM = getInterp(*this).getDynamicLibraryManager();
+    callback(DLM->searchLibrariesForSymbol(mangled_name, search_system).c_str());
+  }
 }
 
-bool InsertOrReplaceJitSymbol(compat::Interpreter& I,
-                              const char* linker_mangled_name,
-                              uint64_t address) {
+bool InsertOrReplaceJitSymbolImpl(compat::Interpreter& I,
+                                  const char* linker_mangled_name,
+                                  uint64_t address) {
   // FIXME: This approach is problematic since we could replace a symbol
   // whose address was already taken by clients.
   //
@@ -3727,13 +4007,14 @@ bool InsertOrReplaceJitSymbol(compat::Interpreter& I,
   return false;
 }
 
-bool InsertOrReplaceJitSymbol(const char* linker_mangled_name,
+bool CppInterpWrapper::InsertOrReplaceJitSymbol(const char* linker_mangled_name,
                               uint64_t address) {
-  return InsertOrReplaceJitSymbol(getInterp(), linker_mangled_name, address);
+  return InsertOrReplaceJitSymbolImpl(getInterp(*this), linker_mangled_name, address);
 }
 
-std::string ObjToString(const char* type, void* obj) {
-  return getInterp().toString(type, obj);
+void CppInterpWrapper::ObjToString(const char* type, void* obj, CppCallback<void(const char*)> callback) {
+  if (callback)
+    callback(getInterp(*this).toString(type, obj).c_str());
 }
 
 static Decl* InstantiateTemplate(TemplateDecl* TemplateD,
@@ -3752,13 +4033,22 @@ static Decl* InstantiateTemplate(TemplateDecl* TemplateD,
       // FIXME: Diagnose what happened.
       (void)Result;
     }
-    if (instantiate_body)
-      InstantiateFunctionDefinition(Specialization);
+    if (instantiate_body && Specialization) {
+      if (auto* FD = dyn_cast_or_null<FunctionDecl>(Specialization)) {
+        S.InstantiateFunctionDefinition(SourceLocation(), FD,
+                                        /*Recursive=*/true,
+                                        /*DefinitionRequired=*/true);
+      }
+    }
     return Specialization;
   }
 
   if (auto* VarTemplate = dyn_cast<VarTemplateDecl>(TemplateD)) {
+#if CLANG_VERSION_MAJOR < 22
     DeclResult R = S.CheckVarTemplateId(VarTemplate, fakeLoc, fakeLoc, TLI);
+#else
+    DeclResult R = S.CheckVarTemplateId(VarTemplate, fakeLoc, fakeLoc, TLI, /*SetWrittenArgs=*/true);
+#endif
     if (R.isInvalid()) {
       // FIXME: Diagnose
     }
@@ -3767,13 +4057,17 @@ static Decl* InstantiateTemplate(TemplateDecl* TemplateD,
 
   // This will instantiate tape<T> type and return it.
   SourceLocation noLoc;
+#if CLANG_VERSION_MAJOR < 22
   QualType TT = S.CheckTemplateIdType(TemplateName(TemplateD), noLoc, TLI);
+#else
+  QualType TT = S.CheckTemplateIdType(/*Keyword=*/clang::ElaboratedTypeKeyword::None, TemplateName(TemplateD), noLoc, TLI, /*Scope=*/nullptr, /*ForNestedNameSpecifier=*/false);
+#endif
   if (TT.isNull())
     return nullptr;
 
   // Perhaps we can extract this into a new interface.
   S.RequireCompleteType(fakeLoc, TT, diag::err_tentative_def_incomplete_type);
-  return GetScopeFromType(TT);
+  return GetScopeFromTypeQT(TT);
 
   // ASTContext &C = S.getASTContext();
   // // Get clad namespace and its identifier clad::.
@@ -3798,10 +4092,10 @@ Decl* InstantiateTemplate(TemplateDecl* TemplateD,
   return InstantiateTemplate(TemplateD, TLI, S, instantiate_body);
 }
 
-TCppScope_t InstantiateTemplate(compat::Interpreter& I, TCppScope_t tmpl,
-                                const TemplateArgInfo* template_args,
-                                size_t template_args_size,
-                                bool instantiate_body) {
+TCppScope_t InstantiateTemplateImpl(compat::Interpreter& I, TCppScope_t tmpl,
+                                   const TemplateArgInfo* template_args,
+                                   size_t template_args_size,
+                                   bool instantiate_body) {
   auto& S = I.getSema();
   auto& C = S.getASTContext();
 
@@ -3822,20 +4116,24 @@ TCppScope_t InstantiateTemplate(compat::Interpreter& I, TCppScope_t tmpl,
 
   TemplateDecl* TmplD = static_cast<TemplateDecl*>(tmpl);
   // We will create a new decl, push a transaction.
-  compat::SynthesizingCodeRAII RAII(&getInterp());
+  compat::SynthesizingCodeRAII RAII(&I);
   return InstantiateTemplate(TmplD, TemplateArgs, S, instantiate_body);
 }
 
-TCppScope_t InstantiateTemplate(TCppScope_t tmpl,
+TCppScope_t CppInterpWrapper::InstantiateTemplate(TCppScope_t tmpl,
                                 const TemplateArgInfo* template_args,
                                 size_t template_args_size,
                                 bool instantiate_body) {
-  return InstantiateTemplate(getInterp(), tmpl, template_args,
-                             template_args_size, instantiate_body);
+  return InstantiateTemplateImpl(getInterp(*this), tmpl, template_args,
+                                template_args_size, instantiate_body);
 }
 
-void GetClassTemplateInstantiationArgs(TCppScope_t templ_instance,
-                                       std::vector<TemplateArgInfo>& args) {
+void CppInterpWrapper::GetClassTemplateInstantiationArgs(TCppScope_t templ_instance,
+                                     CppCallback<void(const TemplateArgInfo*, size_t)> callback) {
+  if (!callback)
+    return;
+
+  std::vector<TemplateArgInfo> args;
   auto* CTSD = static_cast<ClassTemplateSpecializationDecl*>(templ_instance);
   for (const auto& TA : CTSD->getTemplateInstantiationArgs().asArray()) {
     switch (TA.getKind()) {
@@ -3856,10 +4154,11 @@ void GetClassTemplateInstantiationArgs(TCppScope_t templ_instance,
       args.push_back({TA.getAsType().getAsOpaquePtr()});
     }
   }
+  callback(args.data(), args.size());
 }
 
 TCppFunction_t
-InstantiateTemplateFunctionFromString(const char* function_template) {
+CppInterpWrapper::InstantiateTemplateFunctionFromString(const char* function_template) {
   // FIXME: Drop this interface and replace it with the proper overload
   // resolution handling and template instantiation selection.
 
@@ -3868,20 +4167,24 @@ InstantiateTemplateFunctionFromString(const char* function_template) {
   std::string id = "__Cppyy_GetMethTmpl_" + std::to_string(var_count++);
   std::string instance = "auto " + id + " = " + function_template + ";\n";
 
-  if (!Cpp::Declare(instance.c_str(), /*silent=*/false)) {
-    VarDecl* VD = (VarDecl*)Cpp::GetNamed(id, 0);
+  if (!Declare(instance.c_str(), /*silent=*/false)) {
+    VarDecl* VD = (VarDecl*)GetNamed(id.c_str(), 0);
     DeclRefExpr* DRE = (DeclRefExpr*)VD->getInit()->IgnoreImpCasts();
     return DRE->getDecl();
   }
   return nullptr;
 }
 
-void GetAllCppNames(TCppScope_t scope, std::set<std::string>& names) {
+void CppInterpWrapper::GetAllCppNames(TCppScope_t scope,
+                  CppCallback<void(const char* const*, size_t)> callback) {
+  if (!callback)
+    return;
+
   auto* D = (clang::Decl*)scope;
   clang::DeclContext* DC;
   clang::DeclContext::decl_iterator decl;
 
-  compat::SynthesizingCodeRAII RAII(&getInterp());
+  compat::SynthesizingCodeRAII RAII(&getInterp(*this));
 
   if (auto* TD = dyn_cast_or_null<TagDecl>(D)) {
     DC = clang::TagDecl::castToDeclContext(TD);
@@ -3894,43 +4197,69 @@ void GetAllCppNames(TCppScope_t scope, std::set<std::string>& names) {
     DC = clang::TranslationUnitDecl::castToDeclContext(TUD);
     decl = DC->decls_begin();
   } else {
+    callback(nullptr, 0);
     return;
   }
 
+  std::set<std::string> names;
   for (/* decl set above */; decl != DC->decls_end(); decl++) {
     if (auto* ND = llvm::dyn_cast_or_null<NamedDecl>(*decl)) {
       names.insert(ND->getNameAsString());
     }
   }
+
+  std::vector<const char*> name_ptrs;
+  for (const auto& name : names)
+    name_ptrs.push_back(name.c_str());
+
+  callback(name_ptrs.data(), name_ptrs.size());
 }
 
-void GetEnums(TCppScope_t scope, std::vector<std::string>& Result) {
+void CppInterpWrapper::GetEnums(TCppScope_t scope, CppCallback<void(const char* const*, size_t)> callback) {
+  if (!callback)
+    return;
+
   auto* D = static_cast<clang::Decl*>(scope);
 
-  if (!llvm::isa_and_nonnull<clang::DeclContext>(D))
+  if (!llvm::isa_and_nonnull<clang::DeclContext>(D)) {
+    callback(nullptr, 0);
     return;
+  }
 
   auto* DC = llvm::dyn_cast<clang::DeclContext>(D);
 
   llvm::SmallVector<clang::DeclContext*, 4> DCs;
   DC->collectAllContexts(DCs);
 
+  std::vector<std::string> ResultStrings;
   // FIXME: We should use a lookup based approach instead of brute force
   for (auto* DC : DCs) {
     for (auto decl = DC->decls_begin(); decl != DC->decls_end(); decl++) {
       if (auto* ND = llvm::dyn_cast_or_null<EnumDecl>(*decl)) {
-        Result.push_back(ND->getNameAsString());
+        ResultStrings.push_back(ND->getNameAsString());
       }
     }
   }
+
+  std::vector<const char*> ResultPtrs;
+  for (const auto& s : ResultStrings)
+    ResultPtrs.push_back(s.c_str());
+
+  callback(ResultPtrs.data(), ResultPtrs.size());
 }
+
 
 // FIXME: On the CPyCppyy side the receiver is of type
 //        vector<long int> instead of vector<TCppIndex_t>
-std::vector<long int> GetDimensions(TCppType_t type) {
+void CppInterpWrapper::GetDimensions(TCppType_t type, CppCallback<void(const long int*, size_t)> callback) {
+  if (!callback)
+    return;
+
   QualType Qual = QualType::getFromOpaquePtr(type);
-  if (Qual.isNull())
-    return {};
+  if (Qual.isNull()) {
+    callback(nullptr, 0);
+    return;
+  }
   Qual = Qual.getCanonicalType();
   std::vector<long int> dims;
   if (Qual->isArrayType()) {
@@ -3948,23 +4277,22 @@ std::vector<long int> GetDimensions(TCppType_t type) {
       }
       ArrayType = ArrayType->getElementType()->getAsArrayTypeUnsafe();
     }
-    return dims;
   }
-  return dims;
+  callback(dims.data(), dims.size());
 }
 
-bool IsTypeDerivedFrom(TCppType_t derived, TCppType_t base) {
-  auto& S = getSema();
+bool CppInterpWrapper::IsTypeDerivedFrom(TCppType_t derived, TCppType_t base) {
+  auto& S = getSema(*this);
   auto fakeLoc = GetValidSLoc(S);
   auto derivedType = clang::QualType::getFromOpaquePtr(derived);
   auto baseType = clang::QualType::getFromOpaquePtr(base);
 
-  compat::SynthesizingCodeRAII RAII(&getInterp());
+  compat::SynthesizingCodeRAII RAII(&getInterp(*this));
   return S.IsDerivedFrom(fakeLoc, derivedType, baseType);
 }
 
-std::string GetFunctionArgDefault(TCppFunction_t func,
-                                  TCppIndex_t param_index) {
+static std::string GetFunctionArgDefaultImpl(TCppFunction_t func,
+                                           TCppIndex_t param_index, CppInterpWrapper& Wrapper) {
   auto* D = (clang::Decl*)func;
   clang::ParmVarDecl* PI = nullptr;
 
@@ -3978,7 +4306,7 @@ std::string GetFunctionArgDefault(TCppFunction_t func,
     std::string Result;
     llvm::raw_string_ostream OS(Result);
     Expr* DefaultArgExpr = nullptr;
-    compat::SynthesizingCodeRAII RAII(&getInterp());
+    compat::SynthesizingCodeRAII RAII(&getInterp(Wrapper));
     if (PI->hasUninstantiatedDefaultArg())
       DefaultArgExpr = PI->getUninstantiatedDefaultArg();
     else
@@ -4002,7 +4330,13 @@ std::string GetFunctionArgDefault(TCppFunction_t func,
   return "";
 }
 
-bool IsConstMethod(TCppFunction_t method) {
+void CppInterpWrapper::GetFunctionArgDefault(TCppFunction_t func, TCppIndex_t param_index,
+                          CppCallback<void(const char*)> callback) {
+  if (callback)
+    callback(GetFunctionArgDefaultImpl(func, param_index, *this).c_str());
+}
+
+bool CppInterpWrapper::IsConstMethod(TCppFunction_t method) {
   if (!method)
     return false;
 
@@ -4013,7 +4347,7 @@ bool IsConstMethod(TCppFunction_t method) {
   return false;
 }
 
-std::string GetFunctionArgName(TCppFunction_t func, TCppIndex_t param_index) {
+static std::string GetFunctionArgNameImpl(TCppFunction_t func, TCppIndex_t param_index) {
   auto* D = (clang::Decl*)func;
   clang::ParmVarDecl* PI = nullptr;
 
@@ -4025,11 +4359,24 @@ std::string GetFunctionArgName(TCppFunction_t func, TCppIndex_t param_index) {
   return PI->getNameAsString();
 }
 
-std::string GetSpellingFromOperator(Operator Operator) {
-  return clang::getOperatorSpelling((clang::OverloadedOperatorKind)Operator);
+void CppInterpWrapper::GetFunctionArgName(TCppFunction_t func, TCppIndex_t param_index,
+                      CppCallback<void(const char*)> callback) {
+  if (callback)
+    callback(GetFunctionArgNameImpl(func, param_index).c_str());
 }
 
-Operator GetOperatorFromSpelling(const std::string& op) {
+static std::string GetSpellingFromOperatorImpl(Operator op) {
+  return clang::getOperatorSpelling((clang::OverloadedOperatorKind)op);
+}
+
+void CppInterpWrapper::GetSpellingFromOperator(Operator op, CppCallback<void(const char*)> callback) {
+  if (callback)
+    callback(GetSpellingFromOperatorImpl(op).c_str());
+}
+
+Operator CppInterpWrapper::GetOperatorFromSpelling(const char* op) {
+  if (!op)
+    return Operator::OP_None;
 #define OVERLOADED_OPERATOR(Name, Spelling, Token, Unary, Binary, MemberOnly)  \
   if ((Spelling) == op) {                                                      \
     return (Operator)OO_##Name;                                                \
@@ -4038,7 +4385,7 @@ Operator GetOperatorFromSpelling(const std::string& op) {
   return Operator::OP_None;
 }
 
-OperatorArity GetOperatorArity(TCppFunction_t op) {
+OperatorArity CppInterpWrapper::GetOperatorArity(TCppFunction_t op) {
   Decl* D = static_cast<Decl*>(op);
   if (auto* FD = llvm::dyn_cast<FunctionDecl>(D)) {
     if (FD->isOverloadedOperator()) {
@@ -4061,12 +4408,16 @@ OperatorArity GetOperatorArity(TCppFunction_t op) {
   return (OperatorArity)~0U;
 }
 
-void GetOperator(TCppScope_t scope, Operator op,
-                 std::vector<TCppFunction_t>& operators, OperatorArity kind) {
+void CppInterpWrapper::GetOperator(TCppScope_t scope, Operator op,
+               CppCallback<void(const TCppFunction_t*, size_t)> callback, OperatorArity kind) {
+  if (!callback)
+    return;
+
+  std::vector<TCppFunction_t> operators;
   Decl* D = static_cast<Decl*>(scope);
-  compat::SynthesizingCodeRAII RAII(&getInterp());
+  compat::SynthesizingCodeRAII RAII(&getInterp(*this));
   if (auto* CXXRD = llvm::dyn_cast_or_null<CXXRecordDecl>(D)) {
-    auto fn = [&operators, kind, op](const RecordDecl* RD) {
+    auto fn = [this, &operators, kind, op](const RecordDecl* RD) {
       ASTContext& C = RD->getASTContext();
       DeclContextLookupResult Result =
           RD->lookup(C.DeclarationNames.getCXXOperatorName(
@@ -4080,7 +4431,7 @@ void GetOperator(TCppScope_t scope, Operator op,
     fn(CXXRD);
     CXXRD->forallBases(fn);
   } else if (auto* DC = llvm::dyn_cast_or_null<DeclContext>(D)) {
-    ASTContext& C = getSema().getASTContext();
+    ASTContext& C = getSema(*this).getASTContext();
     DeclContextLookupResult Result =
         DC->lookup(C.DeclarationNames.getCXXOperatorName(
             (clang::OverloadedOperatorKind)op));
@@ -4090,29 +4441,37 @@ void GetOperator(TCppScope_t scope, Operator op,
         operators.push_back(i);
     }
   }
+  callback(operators.data(), operators.size());
 }
 
-TCppObject_t Allocate(TCppScope_t scope, TCppIndex_t count) {
-  return (TCppObject_t)::operator new(Cpp::SizeOf(scope) * count);
+TCppObject_t CppInterpWrapper::Allocate(TCppScope_t scope, TCppIndex_t count) {
+  return (TCppObject_t)::operator new(SizeOf(scope) * count);
 }
 
-void Deallocate(TCppScope_t scope, TCppObject_t address, TCppIndex_t count) {
-  size_t bytes = Cpp::SizeOf(scope) * count;
+void CppInterpWrapper::Deallocate(TCppScope_t scope, TCppObject_t address, TCppIndex_t count) {
+  size_t bytes = SizeOf(scope) * count;
   ::operator delete(address, bytes);
 }
 
 // FIXME: Add optional arguments to the operator new.
-TCppObject_t Construct(compat::Interpreter& interp, TCppScope_t scope,
-                       void* arena /*=nullptr*/, TCppIndex_t count /*=1UL*/) {
+TCppObject_t ConstructImpl(compat::Interpreter& interp, TCppScope_t scope,
+                           void* arena, TCppIndex_t count) {
+  auto* D = static_cast<Decl*>(scope);
+  bool isConstructor = isa_and_nonnull<CXXConstructorDecl>(D);
+  bool isClass = isa_and_nonnull<CXXRecordDecl>(D);
 
-  if (!Cpp::IsConstructor(scope) && !Cpp::IsClass(scope))
+  if (!isConstructor && !isClass)
     return nullptr;
-  if (Cpp::IsClass(scope) && !HasDefaultConstructor(scope))
-    return nullptr;
+  // HasDefaultConstructor inline (no interpreter needed)
+  if (isClass) {
+    auto* CXXRD = cast<CXXRecordDecl>(D);
+    if (!CXXRD->hasDefaultConstructor())
+      return nullptr;
+  }
 
   TCppFunction_t ctor = nullptr;
-  if (Cpp::IsClass(scope))
-    ctor = Cpp::GetDefaultConstructor(scope);
+  if (isClass)
+    ctor = LookupDefaultConstructor(interp, scope);
   else // a ctor
     ctor = scope;
 
@@ -4127,13 +4486,13 @@ TCppObject_t Construct(compat::Interpreter& interp, TCppScope_t scope,
   return nullptr;
 }
 
-TCppObject_t Construct(TCppScope_t scope, void* arena /*=nullptr*/,
+TCppObject_t CppInterpWrapper::Construct(TCppScope_t scope, void* arena /*=nullptr*/,
                        TCppIndex_t count /*=1UL*/) {
-  return Construct(getInterp(), scope, arena, count);
+  return ConstructImpl(getInterp(*this), scope, arena, count);
 }
 
-bool Destruct(compat::Interpreter& interp, TCppObject_t This, const Decl* Class,
-              bool withFree, TCppIndex_t nary) {
+bool DestructImpl(compat::Interpreter& interp, TCppObject_t This, const Decl* Class,
+                  bool withFree, TCppIndex_t nary) {
   if (auto wrapper = make_dtor_wrapper(interp, Class)) {
     (*wrapper)(This, nary, withFree);
     return true;
@@ -4142,10 +4501,10 @@ bool Destruct(compat::Interpreter& interp, TCppObject_t This, const Decl* Class,
   // FIXME: Enable stronger diagnostics
 }
 
-bool Destruct(TCppObject_t This, TCppConstScope_t scope,
+bool CppInterpWrapper::Destruct(TCppObject_t This, TCppConstScope_t scope,
               bool withFree /*=true*/, TCppIndex_t count /*=0UL*/) {
   const auto* Class = static_cast<const Decl*>(scope);
-  return Destruct(getInterp(), This, Class, withFree, count);
+  return DestructImpl(getInterp(*this), This, Class, withFree, count);
 }
 
 class StreamCaptureInfo {
@@ -4153,10 +4512,11 @@ class StreamCaptureInfo {
   int m_FD = -1;
   int m_DupFD = -1;
   bool m_OwnsFile = true;
+  compat::Interpreter* m_Interp = nullptr;
 
 public:
 #ifdef _MSC_VER
-  StreamCaptureInfo(int FD)
+  StreamCaptureInfo(int FD, compat::Interpreter* interp = nullptr)
       : m_TempFile{[]() {
           FILE* stream = nullptr;
           errno_t err;
@@ -4165,18 +4525,18 @@ public:
             printf("Cannot create temporary file!\n");
           return stream;
         }()},
-        m_FD(FD) {
+        m_FD(FD), m_Interp(interp) {
 #else
-  StreamCaptureInfo(int FD) : m_FD(FD) {
+  StreamCaptureInfo(int FD, compat::Interpreter* interp = nullptr)
+      : m_FD(FD), m_Interp(interp) {
 #if !defined(CPPINTEROP_USE_CLING) && !defined(_WIN32)
-    auto& I = getInterp();
-    if (I.isOutOfProcess()) {
+    if (m_Interp && m_Interp->isOutOfProcess()) {
       // Use interpreter-managed redirection file for out-of-process
       // redirection. Since, we are using custom pipes instead of stdout, sterr,
       // it is kind of necessary to have this complication in StreamCaptureInfo.
 
       // TODO(issues/733): Refactor the stream redirection
-      FILE* redirected = I.getRedirectionFileForOutOfProcess(FD);
+      FILE* redirected = m_Interp->getRedirectionFileForOutOfProcess(FD);
       if (redirected) {
         m_TempFile = redirected;
         m_OwnsFile = false;
@@ -4256,8 +4616,7 @@ public:
     close(m_DupFD);
     m_DupFD = -1;
 #if !defined(_WIN32) && !defined(CPPINTEROP_USE_CLING)
-    auto& I = getInterp();
-    if (I.isOutOfProcess()) {
+    if (m_Interp && m_Interp->isOutOfProcess()) {
       int fd = fileno(m_TempFile);
       if (ftruncate(fd, 0) != 0)
         perror("ftruncate");
@@ -4274,37 +4633,2185 @@ static std::stack<StreamCaptureInfo>& GetRedirectionStack() {
   return sRedirectionStack;
 }
 
-void BeginStdStreamCapture(CaptureStreamKind fd_kind) {
-  GetRedirectionStack().emplace((int)fd_kind);
+void CppInterpWrapper::BeginStdStreamCapture(CaptureStreamKind fd_kind) {
+  GetRedirectionStack().emplace((int)fd_kind, &getInterp(*this));
 }
 
-std::string EndStdStreamCapture() {
+void CppInterpWrapper::EndStdStreamCapture(CppCallback<void(const char*)> callback) {
+  if (!callback)
+    return;
   assert(GetRedirectionStack().size());
   StreamCaptureInfo& SCI = GetRedirectionStack().top();
   std::string result = SCI.GetCapturedString();
   GetRedirectionStack().pop();
-  return result;
+  callback(result.c_str());
 }
 
-void CodeComplete(std::vector<std::string>& Results, const char* code,
-                  unsigned complete_line /* = 1U */,
-                  unsigned complete_column /* = 1U */) {
-  compat::codeComplete(Results, getInterp(), code, complete_line,
+void CppInterpWrapper::CodeComplete(CppCallback<void(const char* const*, size_t)> callback, const char* code,
+                 unsigned complete_line,
+                 unsigned complete_column) {
+  if (!callback)
+    return;
+  std::vector<std::string> Results;
+  compat::codeComplete(Results, getInterp(*this), code, complete_line,
                        complete_column);
+
+  std::vector<const char*> ResultPtrs;
+  for (const auto& s : Results)
+    ResultPtrs.push_back(s.c_str());
+  callback(ResultPtrs.data(), ResultPtrs.size());
 }
 
-int Undo(unsigned N) {
-  compat::SynthesizingCodeRAII RAII(&getInterp());
+int CppInterpWrapper::Undo(unsigned N) {
+  compat::SynthesizingCodeRAII RAII(&getInterp(*this));
 #ifdef CPPINTEROP_USE_CLING
   getInterp().unload(N);
   return compat::Interpreter::kSuccess;
 #else
-  return getInterp().undo(N);
+  return getInterp(*this).undo(N);
+#endif
+}
+
+void CppInterpWrapper::DirtyFile(const char* FileName) {
+  if (!FileName || !FileName[0])
+    return;
+
+  auto *CI = getInterp(*this).getCI();
+  clang::SourceManager &SM = CI->getSourceManager();
+  clang::FileManager &FM = CI->getFileManager();
+  clang::Preprocessor &PP = CI->getPreprocessor();
+  clang::HeaderSearch &HS = PP.getHeaderSearchInfo();
+
+  auto FileRefOrErr = FM.getFileRef(FileName, /*OpenFile=*/false,
+                                    /*CacheFailure=*/false);
+  if (!FileRefOrErr) {
+    llvm::consumeError(FileRefOrErr.takeError());
+    return;
+  }
+  clang::FileEntryRef FE = *FileRefOrErr;
+
+  // Clear HeaderSearch state so the file can be #included again
+  // (bypasses pragma once, include guard, etc.)
+  clang::HeaderFileInfo &HFI = HS.getFileInfo(FE);
+  HFI.IsLocallyIncluded = false;
+  HFI.isPragmaOnce = false;
+  HFI.LazyControllingMacro = clang::LazyIdentifierInfoPtr();
+  HFI.IsValid = false;
+
+  // Invalidate SourceManager and FileManager caches so the file
+  // is re-read from disk on the next access.
+  clang::FileID FID = SM.translateFile(FE);
+  if (FID.isValid())
+    SM.invalidateCache(FID);
+  else
+    FM.invalidateCache(FE);
+}
+
+void CppInterpWrapper::GetAllCppNamesWithType(TCppScope_t scope,
+  CppCallback<void(const char* const*, const int*, size_t)> Callback)
+{
+  if (!Callback)
+    return;
+  
+  auto* D = (clang::Decl*)scope;
+  clang::DeclContext* DC;
+  clang::DeclContext::decl_iterator decl;
+
+  if (auto* TD = dyn_cast_or_null<TagDecl>(D)) {
+    DC = clang::TagDecl::castToDeclContext(TD);
+    decl = DC->decls_begin();
+    decl++;
+  } else if (auto* ND = dyn_cast_or_null<NamespaceDecl>(D)) {
+    DC = clang::NamespaceDecl::castToDeclContext(ND);
+    decl = DC->decls_begin();
+  } else if (auto* TUD = dyn_cast_or_null<TranslationUnitDecl>(D)) {
+    DC = clang::TranslationUnitDecl::castToDeclContext(TUD);
+    decl = DC->decls_begin();
+  } else {
+    Callback(nullptr, nullptr, 0);
+    return;
+  }
+
+  std::vector<std::string> names;
+  std::vector<int> types;
+  
+  auto getDeclType = [](const clang::Decl* D) {
+    return D->getKind();
+    // if (llvm::isa<clang::FunctionDecl>(D))
+    //   return DECL_TYPE_FUNCTION;
+    // else if (llvm::isa<clang::CXXRecordDecl>(D)) {
+    //   auto* RD = llvm::cast<clang::CXXRecordDecl>(D);
+    //   if (RD->isClass())
+    //     return DECL_TYPE_CLASS;
+    //   else if (RD->isStruct())
+    //     return DECL_TYPE_STRUCT;
+    //   else if (RD->isUnion())
+    //     return DECL_TYPE_UNION;
+    // }
+    // else if (llvm::isa<clang::EnumDecl>(D))
+    //   return DECL_TYPE_ENUM;
+    // else if (llvm::isa<clang::TypedefNameDecl>(D))
+    //   return DECL_TYPE_TYPEDEF;
+    // else if (llvm::isa<clang::VarDecl>(D))
+    //   return DECL_TYPE_VAR;
+    // else if (llvm::isa<clang::NamespaceDecl>(D))
+    //   return DECL_TYPE_NAMESPACE;
+    // else if (llvm::isa<clang::ClassTemplateDecl>(D))
+    //   return DECL_TYPE_CLASS_TEMPLATE;
+    // else if (llvm::isa<clang::FunctionTemplateDecl>(D))
+    //   return DECL_TYPE_FUNCTION_TEMPLATE;
+    // else if (llvm::isa<clang::VarTemplateDecl>(D))
+    //   return DECL_TYPE_VAR_TEMPLATE;
+    // else if (llvm::isa<clang::TemplateDecl>(D))
+    //   return DECL_TYPE_TEMPLATE;
+    //
+    // return DECL_TYPE_UNKNOWN;
+  };
+  
+  for (/* decl set above */; decl != DC->decls_end(); decl++) {
+    if (auto* ND = llvm::dyn_cast_or_null<NamedDecl>(*decl)) {
+      names.push_back(ND->getNameAsString());
+
+      types.push_back(getDeclType(ND));
+    }
+  }
+
+  std::vector<const char*> name_ptrs;
+  for (const auto& name : names)
+    name_ptrs.push_back(name.c_str());
+
+  Callback(name_ptrs.data(), types.data(), name_ptrs.size());
+}
+
+
+void CppInterpWrapper::GetAllCppNamesWithTypeName(TCppScope_t scope,
+CppCallback<void(const char* const*, const char* const*, size_t)> Callback)
+{
+  if (!Callback)
+    return;
+  
+  auto* D = (clang::Decl*)scope;
+  clang::DeclContext* DC;
+  clang::DeclContext::decl_iterator decl;
+
+  if (auto* TD = dyn_cast_or_null<TagDecl>(D)) {
+    DC = clang::TagDecl::castToDeclContext(TD);
+    decl = DC->decls_begin();
+    decl++;
+  } else if (auto* ND = dyn_cast_or_null<NamespaceDecl>(D)) {
+    DC = clang::NamespaceDecl::castToDeclContext(ND);
+    decl = DC->decls_begin();
+  } else if (auto* TUD = dyn_cast_or_null<TranslationUnitDecl>(D)) {
+    DC = clang::TranslationUnitDecl::castToDeclContext(TUD);
+    decl = DC->decls_begin();
+  } else {
+    Callback(nullptr, nullptr, 0);
+    return;
+  }
+
+  std::vector<std::string> names;
+  std::vector<std::string> types;
+  
+  for (/* decl set above */; decl != DC->decls_end(); decl++) {
+    if (auto* ND = llvm::dyn_cast_or_null<NamedDecl>(*decl)) {
+      names.push_back(ND->getNameAsString());
+      types.push_back(ND->getDeclKindName());
+    }
+  }
+
+  std::vector<const char*> name_ptrs;
+  std::vector<const char*> types_ptrs;
+  for (int i=0;i<names.size();i++) {   
+    name_ptrs.push_back(names[i].c_str());
+    types_ptrs.push_back(types[i].c_str());
+  }
+
+  Callback(name_ptrs.data(), types_ptrs.data(), name_ptrs.size());
+}
+
+static const char *GetStableCStr(llvm::StringSet<> &SavedStrings, StringRef S) {
+  return SavedStrings.insert(S).first->getKeyData();
+}
+
+namespace {
+
+using SemanticTokenKind = CppInterpWrapper::SemanticTokenKind;
+
+std::recursive_mutex& getSemanticTokenMutex() {
+  static std::recursive_mutex Mutex;
+  return Mutex;
+}
+
+enum class SemanticTokenChildProfile {
+  InheritPch,
+  Clone,
+  NoPch,
+  NoModules,
+  StrictIsolated,
+};
+
+bool isSemanticTokenDiagEnabled() {
+  static const bool Enabled = []() {
+    const char* Value = std::getenv("CLING_CPPINTEROP_SEMANTIC_DIAG");
+    return Value && Value[0] != '\0' && Value[0] != '0';
+  }();
+  return Enabled;
+}
+
+bool shouldPreloadSemanticTokenLookups() {
+  static const bool Enabled = []() {
+    const char* Value =
+        std::getenv("CLING_CPPINTEROP_SEMANTIC_PRELOAD_LOOKUPS");
+    return Value && Value[0] != '\0' && Value[0] != '0';
+  }();
+  return Enabled;
+}
+
+bool shouldReplaySemanticTokenBuildGlobalDefines() {
+  static const bool Enabled = []() {
+    const char* Value =
+        std::getenv("CLING_CPPINTEROP_SEMANTIC_REPLAY_BUILD_GLOBAL_DEFINES");
+    return Value && Value[0] != '\0' && Value[0] != '0';
+  }();
+  return Enabled;
+}
+
+bool shouldReplaySemanticTokenMinimalWindowsApi() {
+  static const bool Enabled = []() {
+    const char* Value =
+        std::getenv("CLING_CPPINTEROP_SEMANTIC_REPLAY_MINIMAL_WINDOWS_API");
+    return Value && Value[0] != '\0' && Value[0] != '0';
+  }();
+  return Enabled;
+}
+
+bool shouldReplaySemanticTokenMinimalWindowsApiPpOnly() {
+  static const bool Enabled = []() {
+    const char* Value = std::getenv(
+        "CLING_CPPINTEROP_SEMANTIC_REPLAY_MINIMAL_WINDOWS_API_PP_ONLY");
+    return Value && Value[0] != '\0' && Value[0] != '0';
+  }();
+  return Enabled;
+}
+
+bool shouldReplaySemanticTokenMinimalWindowsApiDeclOnly() {
+  static const bool Enabled = []() {
+    const char* Value = std::getenv(
+        "CLING_CPPINTEROP_SEMANTIC_REPLAY_MINIMAL_WINDOWS_API_DECL_ONLY");
+    return Value && Value[0] != '\0' && Value[0] != '0';
+  }();
+  return Enabled;
+}
+
+llvm::StringRef getSemanticTokenMinimalWindowsApiDeclSlice() {
+  static const std::string Slice = []() {
+    const char* Value = std::getenv(
+        "CLING_CPPINTEROP_SEMANTIC_REPLAY_MINIMAL_WINDOWS_API_DECL_SLICE");
+    return Value ? std::string(Value) : std::string();
+  }();
+  return Slice;
+}
+
+llvm::StringRef getSemanticTokenMinimalWindowsApiDeclFunctions() {
+  static const std::string Functions = []() {
+    const char* Value = std::getenv(
+        "CLING_CPPINTEROP_SEMANTIC_REPLAY_MINIMAL_WINDOWS_API_DECL_FUNCTIONS");
+    return Value ? std::string(Value) : std::string();
+  }();
+  return Functions;
+}
+
+bool shouldReplaySemanticTokenPchApiMacros() {
+  static const bool Enabled = []() {
+    const char* Value =
+        std::getenv("CLING_CPPINTEROP_SEMANTIC_REPLAY_PCH_API_MACROS");
+    return Value && Value[0] != '\0' && Value[0] != '0';
+  }();
+  return Enabled;
+}
+
+bool shouldSkipSemanticTokenWindowsExternalDecls() {
+  static const bool Enabled = []() {
+    const char* Value =
+        std::getenv("CLING_CPPINTEROP_SEMANTIC_SKIP_WINDOWS_EXTERNAL_DECLS");
+    return Value && Value[0] != '\0' && Value[0] != '0';
+  }();
+  return Enabled;
+}
+
+bool isSemanticTokenWindowsDeclPath(llvm::StringRef FilePath) {
+  if (FilePath.empty())
+    return false;
+
+  std::string NormalizedPath = FilePath.str();
+  std::replace(NormalizedPath.begin(), NormalizedPath.end(), '\\', '/');
+  llvm::StringRef PathRef(NormalizedPath);
+  return PathRef.contains("/Runtime/Core/Public/Windows/") ||
+         PathRef.contains("/Runtime/Core/Public/Microsoft/MinimalWindowsApi.h") ||
+         PathRef.contains("/Runtime/Core/Private/Microsoft/MinimalWindowsApi.cpp") ||
+         PathRef.contains("/Windows Kits/") ||
+         PathRef.contains("/Windows/WindowsHWrapper.h") ||
+         PathRef.contains("/Windows/MinWindows.h");
+}
+
+std::string getSemanticTokenDeclSourcePath(const Decl* D,
+                                           const SourceManager& SM) {
+  if (!D)
+    return {};
+
+  SourceLocation Loc = D->getLocation();
+  if (Loc.isInvalid())
+    return {};
+
+  SourceLocation FileLoc = SM.getFileLoc(Loc);
+  if (FileLoc.isInvalid())
+    return {};
+
+  return SM.getFilename(FileLoc).str();
+}
+
+std::string derivePchHeaderPath(llvm::StringRef ImplicitPchPath) {
+  if (ImplicitPchPath.empty())
+    return {};
+
+  llvm::StringRef Path = ImplicitPchPath;
+  if (Path.ends_with_insensitive(".pch"))
+    Path = Path.drop_back(4);
+  return Path.str();
+}
+
+std::string extractIncludedPathFromPchHeaderBySuffix(llvm::StringRef PchHeaderPath,
+                                                     llvm::StringRef Suffix) {
+  if (PchHeaderPath.empty())
+    return {};
+
+  auto BufferOrErr = llvm::MemoryBuffer::getFile(PchHeaderPath);
+  if (!BufferOrErr)
+    return {};
+
+  for (llvm::StringRef Line : llvm::split(BufferOrErr.get()->getBuffer(), '\n')) {
+    llvm::StringRef Trimmed = Line.trim();
+    if (!Trimmed.starts_with("#include \""))
+      continue;
+    Trimmed = Trimmed.drop_front(10);
+    size_t QuotePos = Trimmed.find('"');
+    if (QuotePos == llvm::StringRef::npos)
+      continue;
+    llvm::StringRef IncludePath = Trimmed.take_front(QuotePos);
+    if (IncludePath.ends_with(Suffix))
+      return IncludePath.str();
+  }
+
+  return {};
+}
+
+std::string extractBuildGlobalDefinesPathFromPchHeader(llvm::StringRef PchHeaderPath) {
+  return extractIncludedPathFromPchHeaderBySuffix(PchHeaderPath,
+                                                  "BuildGlobalDefines.h");
+}
+
+std::string extractMinimalWindowsApiPathFromPchHeader(llvm::StringRef PchHeaderPath) {
+  return extractIncludedPathFromPchHeaderBySuffix(PchHeaderPath,
+                                                  "Microsoft/MinimalWindowsApi.h");
+}
+
+std::string resolveSemanticTokenReplayIncludePath(CompilerInstance& ParentCI,
+                                                  llvm::StringRef IncludePath) {
+  if (IncludePath.empty())
+    return {};
+  if (llvm::sys::path::is_absolute(IncludePath))
+    return IncludePath.str();
+  if (!ParentCI.hasPreprocessor())
+    return IncludePath.str();
+
+  auto Dir = ParentCI.getFileManager().getOptionalDirectoryRef(".");
+  if (!Dir)
+    return IncludePath.str();
+
+  HeaderSearch& HS = ParentCI.getPreprocessor().getHeaderSearchInfo();
+  SmallVector<std::pair<OptionalFileEntryRef, DirectoryEntryRef>, 1> CWD;
+  CWD.push_back({std::nullopt, *Dir});
+  OptionalFileEntryRef FE = HS.LookupFile(IncludePath, SourceLocation(),
+                                          /*isAngled=*/false,
+                                          /*FromDir=*/nullptr,
+                                          /*CurDir=*/nullptr, CWD,
+                                          /*SearchPath=*/nullptr,
+                                          /*RelativePath=*/nullptr,
+                                          /*RequestingModule=*/nullptr,
+                                          /*SuggestedModule=*/nullptr,
+                                          /*IsMapped=*/nullptr,
+                                          /*IsFrameworkFound=*/nullptr);
+  if (!FE)
+    for (const auto& Entry : ParentCI.getInvocation().getHeaderSearchOpts().UserEntries) {
+      llvm::SmallString<260> CandidatePath(Entry.Path);
+      llvm::sys::path::append(CandidatePath, IncludePath);
+      if (llvm::sys::fs::exists(CandidatePath))
+        return CandidatePath.str().str();
+    }
+  if (!FE)
+    return IncludePath.str();
+  return FE->getName().str();
+}
+
+std::string resolveSemanticTokenReplayIncludePathFromRsp(llvm::StringRef PchHeaderPath,
+                                                         llvm::StringRef IncludePath) {
+  if (PchHeaderPath.empty() || IncludePath.empty())
+    return {};
+
+  llvm::SmallString<260> RspPath(PchHeaderPath);
+  llvm::sys::path::remove_filename(RspPath);
+  llvm::sys::path::append(RspPath, "ClingIncludePaths_Default.rsp");
+  auto BufferOrErr = llvm::MemoryBuffer::getFile(RspPath);
+  if (!BufferOrErr)
+    return {};
+
+  for (llvm::StringRef Line : llvm::split(BufferOrErr.get()->getBuffer(), '\n')) {
+    llvm::StringRef Trimmed = Line.trim();
+    if (!Trimmed.starts_with("-I ") && !Trimmed.starts_with("/I "))
+      continue;
+    Trimmed = Trimmed.drop_front(3).trim();
+    if (Trimmed.size() >= 2 && Trimmed.front() == '"' && Trimmed.back() == '"')
+      Trimmed = Trimmed.drop_front().drop_back();
+    if (Trimmed.empty())
+      continue;
+
+    llvm::SmallString<260> CandidatePath(Trimmed);
+    llvm::sys::path::append(CandidatePath, IncludePath);
+    if (llvm::sys::fs::exists(CandidatePath))
+      return CandidatePath.str().str();
+  }
+
+  return {};
+}
+
+bool replayBuildGlobalDefinesAsMacroInclude(CompilerInvocation& Invocation,
+                                            llvm::StringRef BuildGlobalDefinesPath) {
+  if (BuildGlobalDefinesPath.empty())
+    return false;
+
+  auto& PPOpts = Invocation.getPreprocessorOpts();
+  PPOpts.MacroIncludes.emplace_back(BuildGlobalDefinesPath.str());
+  return true;
+}
+
+unsigned replayPchApiMacros(CompilerInvocation& Invocation,
+                            llvm::StringRef PchHeaderPath) {
+  if (PchHeaderPath.empty())
+    return 0U;
+
+  auto BufferOrErr = llvm::MemoryBuffer::getFile(PchHeaderPath);
+  if (!BufferOrErr)
+    return 0U;
+
+  unsigned ReplayedCount = 0U;
+  auto& PPOpts = Invocation.getPreprocessorOpts();
+  static constexpr llvm::StringLiteral AllowedApiMacros[] = {
+      "CORE_API",
+  };
+  for (llvm::StringRef Line : llvm::split(BufferOrErr.get()->getBuffer(), '\n')) {
+    llvm::StringRef Trimmed = Line.trim();
+    if (!Trimmed.starts_with("#define "))
+      continue;
+
+    Trimmed = Trimmed.drop_front(8).trim();
+    if (Trimmed.empty())
+      continue;
+
+    size_t SpacePos = Trimmed.find_first_of(" \t");
+    llvm::StringRef Name = SpacePos == llvm::StringRef::npos
+                               ? Trimmed
+                               : Trimmed.take_front(SpacePos).trim();
+    llvm::StringRef Value = SpacePos == llvm::StringRef::npos
+                                ? llvm::StringRef()
+                                : Trimmed.drop_front(SpacePos).trim();
+    if (Name.empty())
+      continue;
+
+    bool IsAllowed = false;
+    for (llvm::StringLiteral AllowedName : AllowedApiMacros) {
+      if (Name == AllowedName) {
+        IsAllowed = true;
+        break;
+      }
+    }
+    if (!IsAllowed)
+      continue;
+
+    std::string Macro = Name.str();
+    if (!Value.empty()) {
+      Macro += "=";
+      Macro += Value.str();
+    }
+    PPOpts.addMacroDef(Macro);
+    ++ReplayedCount;
+  }
+
+  return ReplayedCount;
+}
+
+bool replaySemanticTokenInclude(CompilerInvocation& Invocation,
+                                llvm::StringRef IncludePath) {
+  if (IncludePath.empty())
+    return false;
+
+  auto& PPOpts = Invocation.getPreprocessorOpts();
+  PPOpts.Includes.emplace_back(IncludePath.str());
+  return true;
+}
+
+bool shouldKeepSemanticTokenMinimalWindowsApiPpOnlyLine(llvm::StringRef Line) {
+  llvm::StringRef Trimmed = Line.trim();
+  if (Trimmed.empty())
+    return true;
+  if (Trimmed.starts_with("//") || Trimmed.starts_with("/*") ||
+      Trimmed.starts_with("*"))
+    return true;
+  if (Trimmed.starts_with("#pragma") || Trimmed.starts_with("#define") ||
+      Trimmed.starts_with("#undef") || Trimmed.starts_with("#ifdef") ||
+      Trimmed.starts_with("#ifndef") || Trimmed.starts_with("#if") ||
+      Trimmed.starts_with("#elif") || Trimmed.starts_with("#else") ||
+      Trimmed.starts_with("#endif") || Trimmed.starts_with("#error") ||
+      Trimmed.starts_with("#line"))
+    return !Trimmed.starts_with("#include");
+  return false;
+}
+
+std::string createSemanticTokenMinimalWindowsApiPpOnlyReplay(
+    llvm::StringRef MinimalWindowsApiPath, unsigned& KeptLineCount,
+    unsigned& DroppedLineCount) {
+  KeptLineCount = 0U;
+  DroppedLineCount = 0U;
+  if (MinimalWindowsApiPath.empty())
+    return {};
+
+  auto BufferOrErr = llvm::MemoryBuffer::getFile(MinimalWindowsApiPath);
+  if (!BufferOrErr)
+    return {};
+
+  llvm::SmallString<260> TempPath;
+  if (llvm::sys::fs::createTemporaryFile("semantic-token-minwin-pp-only", "h",
+                                         TempPath))
+    return {};
+
+  std::error_code EC;
+  llvm::raw_fd_ostream OS(TempPath, EC);
+  if (EC)
+    return {};
+
+  for (llvm::StringRef Line : llvm::split(BufferOrErr.get()->getBuffer(), '\n')) {
+    if (shouldKeepSemanticTokenMinimalWindowsApiPpOnlyLine(Line)) {
+      OS << Line << '\n';
+      ++KeptLineCount;
+    } else {
+      ++DroppedLineCount;
+    }
+  }
+  OS.flush();
+  return TempPath.str().str();
+}
+
+bool shouldKeepSemanticTokenMinimalWindowsApiDeclOnlyLine(llvm::StringRef Line) {
+  llvm::StringRef Trimmed = Line.trim();
+  if (Trimmed.empty())
+    return false;
+  if (Trimmed.starts_with("//") || Trimmed.starts_with("/*") ||
+      Trimmed.starts_with("*"))
+    return false;
+  if (Trimmed.starts_with("#") || Trimmed.starts_with("PRAGMA_"))
+    return false;
+  return true;
+}
+
+std::string createSemanticTokenMinimalWindowsApiDeclOnlyReplay(
+    llvm::StringRef MinimalWindowsApiPath, unsigned& KeptLineCount,
+    unsigned& DroppedLineCount) {
+  KeptLineCount = 0U;
+  DroppedLineCount = 0U;
+  if (MinimalWindowsApiPath.empty())
+    return {};
+
+  auto BufferOrErr = llvm::MemoryBuffer::getFile(MinimalWindowsApiPath);
+  if (!BufferOrErr)
+    return {};
+
+  llvm::SmallString<260> TempPath;
+  if (llvm::sys::fs::createTemporaryFile("semantic-token-minwin-decl-only", "h",
+                                         TempPath))
+    return {};
+
+  std::error_code EC;
+  llvm::raw_fd_ostream OS(TempPath, EC);
+  if (EC)
+    return {};
+
+  OS << "#define MINIMAL_WINDOWS_API CORE_API\n";
+  OS << "#define WINAPI __stdcall\n";
+
+  enum class DeclSliceMode {
+    Full,
+    Types,
+    ApiFunctions,
+    ApiSync,
+    ApiCritical,
+    ApiCriticalFirst,
+    ApiCriticalSecond,
+    ApiSrwLock,
+    ApiSrwLockFirst,
+    ApiSrwLockSecond,
+    ApiIo,
+    ApiTls,
+    ApiMisc,
+    ApiModules,
+    ApiLoadLibrary,
+    ApiFreeLibrary,
+    ApiSystem,
+    MirrorStructs,
+    InlineWrappers,
+  };
+
+  const DeclSliceMode SliceMode = [&]() {
+    llvm::StringRef Slice = getSemanticTokenMinimalWindowsApiDeclSlice().trim();
+    if (Slice.equals_insensitive("types"))
+      return DeclSliceMode::Types;
+    if (Slice.equals_insensitive("api-functions"))
+      return DeclSliceMode::ApiFunctions;
+    if (Slice.equals_insensitive("api-sync"))
+      return DeclSliceMode::ApiSync;
+    if (Slice.equals_insensitive("api-critical"))
+      return DeclSliceMode::ApiCritical;
+    if (Slice.equals_insensitive("api-critical-first"))
+      return DeclSliceMode::ApiCriticalFirst;
+    if (Slice.equals_insensitive("api-critical-second"))
+      return DeclSliceMode::ApiCriticalSecond;
+    if (Slice.equals_insensitive("api-srwlock"))
+      return DeclSliceMode::ApiSrwLock;
+    if (Slice.equals_insensitive("api-srwlock-first"))
+      return DeclSliceMode::ApiSrwLockFirst;
+    if (Slice.equals_insensitive("api-srwlock-second"))
+      return DeclSliceMode::ApiSrwLockSecond;
+    if (Slice.equals_insensitive("api-io"))
+      return DeclSliceMode::ApiIo;
+    if (Slice.equals_insensitive("api-tls"))
+      return DeclSliceMode::ApiTls;
+    if (Slice.equals_insensitive("api-misc"))
+      return DeclSliceMode::ApiMisc;
+    if (Slice.equals_insensitive("api-modules"))
+      return DeclSliceMode::ApiModules;
+    if (Slice.equals_insensitive("api-loadlibrary"))
+      return DeclSliceMode::ApiLoadLibrary;
+    if (Slice.equals_insensitive("api-freelibrary"))
+      return DeclSliceMode::ApiFreeLibrary;
+    if (Slice.equals_insensitive("api-system"))
+      return DeclSliceMode::ApiSystem;
+    if (Slice.equals_insensitive("mirror-structs"))
+      return DeclSliceMode::MirrorStructs;
+    if (Slice.equals_insensitive("inline-wrappers"))
+      return DeclSliceMode::InlineWrappers;
+    return DeclSliceMode::Full;
+  }();
+
+  llvm::SmallVector<std::string, 32> ForwardDeclLines;
+  llvm::SmallVector<std::string, 64> TypeLines;
+  llvm::SmallVector<std::string, 64> ApiFunctionLines;
+  llvm::SmallVector<std::string, 16> MirrorStructLines;
+  llvm::SmallVector<std::string, 64> InlineWrapperLines;
+
+  bool SeenNamespaceWindows = false;
+  bool InNamespaceWindows = false;
+  bool CollectingSrwLockBlock = false;
+  bool CollectingInlineBlock = false;
+  int InlineBraceDepth = 0;
+
+  for (llvm::StringRef RawLine : llvm::split(BufferOrErr.get()->getBuffer(), '\n')) {
+    llvm::StringRef Line = RawLine;
+    llvm::StringRef Trimmed = Line.trim();
+
+    if (Trimmed == "namespace Windows") {
+      SeenNamespaceWindows = true;
+      continue;
+    }
+    if (SeenNamespaceWindows && Trimmed == "{") {
+      InNamespaceWindows = true;
+      SeenNamespaceWindows = false;
+      continue;
+    }
+    if (InNamespaceWindows && Trimmed == "}") {
+      InNamespaceWindows = false;
+      continue;
+    }
+
+    if (!InNamespaceWindows) {
+      if (shouldKeepSemanticTokenMinimalWindowsApiDeclOnlyLine(Line) &&
+          (Trimmed.starts_with("struct ") || Trimmed.starts_with("union "))) {
+        ForwardDeclLines.push_back(Line.str());
+        ++KeptLineCount;
+      } else if (!Trimmed.empty() &&
+                 shouldKeepSemanticTokenMinimalWindowsApiDeclOnlyLine(Line)) {
+        ++DroppedLineCount;
+      } else if (!Trimmed.empty()) {
+        ++DroppedLineCount;
+      }
+      continue;
+    }
+
+    if (CollectingInlineBlock) {
+      InlineWrapperLines.push_back(Line.str());
+      InlineBraceDepth += static_cast<int>(Line.count('{'));
+      InlineBraceDepth -= static_cast<int>(Line.count('}'));
+      ++KeptLineCount;
+      if (InlineBraceDepth <= 0)
+        CollectingInlineBlock = false;
+      continue;
+    }
+
+    if (CollectingSrwLockBlock) {
+      TypeLines.push_back(Line.str());
+      ++KeptLineCount;
+      if (Trimmed == "};")
+        CollectingSrwLockBlock = false;
+      continue;
+    }
+
+    if (!shouldKeepSemanticTokenMinimalWindowsApiDeclOnlyLine(Line)) {
+      if (!Trimmed.empty())
+        ++DroppedLineCount;
+      continue;
+    }
+
+    if (Trimmed.starts_with("typedef ") ||
+        Trimmed.starts_with("static constexpr ")) {
+      TypeLines.push_back(Line.str());
+      ++KeptLineCount;
+      continue;
+    }
+    if (Trimmed.starts_with("struct SRWLOCK")) {
+      TypeLines.push_back(Line.str());
+      ++KeptLineCount;
+      CollectingSrwLockBlock = true;
+      continue;
+    }
+    if (Trimmed.starts_with("MINIMAL_WINDOWS_API ")) {
+      ApiFunctionLines.push_back(Line.str());
+      ++KeptLineCount;
+      continue;
+    }
+    if (Trimmed.starts_with("struct CRITICAL_SECTION") ||
+        Trimmed.starts_with("struct OVERLAPPED") ||
+        Trimmed.starts_with("union LARGE_INTEGER")) {
+      MirrorStructLines.push_back(Line.str());
+      ++KeptLineCount;
+      continue;
+    }
+    if (Trimmed.starts_with("FORCEINLINE ")) {
+      InlineWrapperLines.push_back(Line.str());
+      InlineBraceDepth = static_cast<int>(Line.count('{')) -
+                         static_cast<int>(Line.count('}'));
+      CollectingInlineBlock = true;
+      ++KeptLineCount;
+      if (InlineBraceDepth <= 0)
+        CollectingInlineBlock = false;
+      continue;
+    }
+
+    ++DroppedLineCount;
+  }
+
+  for (const std::string& Line : ForwardDeclLines)
+    OS << Line << '\n';
+
+  OS << "namespace Windows\n{\n";
+  auto EmitLines = [&](const llvm::SmallVectorImpl<std::string>& Lines) {
+    for (const std::string& EmittedLine : Lines)
+      OS << EmittedLine << '\n';
+  };
+  auto EmitFilteredApiFunctionLines = [&](llvm::function_ref<bool(llvm::StringRef)> Predicate) {
+    for (const std::string& EmittedLine : ApiFunctionLines) {
+      if (Predicate(EmittedLine))
+        OS << EmittedLine << '\n';
+    }
+  };
+
+  llvm::SmallVector<std::string, 8> ExplicitApiFunctionPatterns;
+  if (!getSemanticTokenMinimalWindowsApiDeclFunctions().trim().empty()) {
+    llvm::SmallVector<llvm::StringRef, 8> RequestedApiFunctions;
+    getSemanticTokenMinimalWindowsApiDeclFunctions().split(RequestedApiFunctions,
+                                                           ',', -1, false);
+    for (llvm::StringRef RequestedApiFunction : RequestedApiFunctions) {
+      RequestedApiFunction = RequestedApiFunction.trim();
+      if (RequestedApiFunction.empty())
+        continue;
+      ExplicitApiFunctionPatterns.push_back(
+          (" WINAPI " + RequestedApiFunction + "(").str());
+    }
+  }
+
+  EmitLines(TypeLines);
+  if (!ExplicitApiFunctionPatterns.empty()) {
+    EmitFilteredApiFunctionLines([&](llvm::StringRef Line) {
+      for (const std::string& Pattern : ExplicitApiFunctionPatterns) {
+        if (Line.contains(Pattern))
+          return true;
+      }
+      return false;
+    });
+  } else {
+    switch (SliceMode) {
+    case DeclSliceMode::Full:
+      EmitLines(ApiFunctionLines);
+      EmitLines(MirrorStructLines);
+      EmitLines(InlineWrapperLines);
+      break;
+    case DeclSliceMode::Types:
+      break;
+    case DeclSliceMode::ApiFunctions:
+      EmitLines(ApiFunctionLines);
+      break;
+    case DeclSliceMode::ApiSync:
+      EmitFilteredApiFunctionLines([](llvm::StringRef Line) {
+        return Line.contains("CriticalSection") || Line.contains("SRWLock");
+      });
+      break;
+    case DeclSliceMode::ApiCritical:
+      EmitFilteredApiFunctionLines([](llvm::StringRef Line) {
+        return Line.contains("CriticalSection");
+      });
+      break;
+    case DeclSliceMode::ApiCriticalFirst:
+      EmitFilteredApiFunctionLines([](llvm::StringRef Line) {
+        return Line.contains(" WINAPI InitializeCriticalSection(") ||
+               Line.contains(" WINAPI InitializeCriticalSectionAndSpinCount(") ||
+               Line.contains(" WINAPI SetCriticalSectionSpinCount(") ||
+               Line.contains(" WINAPI TryEnterCriticalSection(");
+      });
+      break;
+    case DeclSliceMode::ApiCriticalSecond:
+      EmitFilteredApiFunctionLines([](llvm::StringRef Line) {
+        return Line.contains(" WINAPI EnterCriticalSection(") ||
+               Line.contains(" WINAPI LeaveCriticalSection(") ||
+               Line.contains(" WINAPI DeleteCriticalSection(");
+      });
+      break;
+    case DeclSliceMode::ApiSrwLock:
+      EmitFilteredApiFunctionLines([](llvm::StringRef Line) {
+        return Line.contains("SRWLock");
+      });
+      break;
+    case DeclSliceMode::ApiSrwLockFirst:
+      EmitFilteredApiFunctionLines([](llvm::StringRef Line) {
+        return Line.contains(" WINAPI InitializeSRWLock(") ||
+               Line.contains(" WINAPI AcquireSRWLockShared(") ||
+               Line.contains(" WINAPI ReleaseSRWLockShared(") ||
+               Line.contains(" WINAPI AcquireSRWLockExclusive(");
+      });
+      break;
+    case DeclSliceMode::ApiSrwLockSecond:
+      EmitFilteredApiFunctionLines([](llvm::StringRef Line) {
+        return Line.contains(" WINAPI ReleaseSRWLockExclusive(") ||
+               Line.contains(" WINAPI TryAcquireSRWLockExclusive(") ||
+               Line.contains(" WINAPI TryAcquireSRWLockShared(");
+      });
+      break;
+    case DeclSliceMode::ApiIo:
+      EmitFilteredApiFunctionLines([](llvm::StringRef Line) {
+        return Line.contains("ConnectNamedPipe") ||
+               Line.contains("GetOverlappedResult") ||
+               Line.contains("WriteFile") || Line.contains("ReadFile");
+      });
+      break;
+    case DeclSliceMode::ApiTls:
+      EmitFilteredApiFunctionLines([](llvm::StringRef Line) {
+        return Line.contains("Tls") || Line.contains("Fls");
+      });
+      break;
+    case DeclSliceMode::ApiMisc:
+      EmitFilteredApiFunctionLines([](llvm::StringRef Line) {
+        return Line.contains("LoadLibraryW") || Line.contains("FreeLibrary") ||
+               Line.contains("QueryPerformanceCounter") ||
+               Line.contains("GetCurrentThreadId") ||
+               Line.contains("IsProcessorFeaturePresent");
+      });
+      break;
+    case DeclSliceMode::ApiModules:
+      EmitFilteredApiFunctionLines([](llvm::StringRef Line) {
+        return Line.contains("LoadLibraryW") || Line.contains("FreeLibrary");
+      });
+      break;
+    case DeclSliceMode::ApiLoadLibrary:
+      EmitFilteredApiFunctionLines([](llvm::StringRef Line) {
+        return Line.contains(" WINAPI LoadLibraryW(");
+      });
+      break;
+    case DeclSliceMode::ApiFreeLibrary:
+      EmitFilteredApiFunctionLines([](llvm::StringRef Line) {
+        return Line.contains(" WINAPI FreeLibrary(");
+      });
+      break;
+    case DeclSliceMode::ApiSystem:
+      EmitFilteredApiFunctionLines([](llvm::StringRef Line) {
+        return Line.contains("QueryPerformanceCounter") ||
+               Line.contains("GetCurrentThreadId") ||
+               Line.contains("IsProcessorFeaturePresent");
+      });
+      break;
+    case DeclSliceMode::MirrorStructs:
+      EmitLines(MirrorStructLines);
+      break;
+    case DeclSliceMode::InlineWrappers:
+      EmitLines(ApiFunctionLines);
+      EmitLines(MirrorStructLines);
+      EmitLines(InlineWrapperLines);
+      break;
+    }
+  }
+  OS << "}\n";
+
+  OS.flush();
+  return TempPath.str().str();
+}
+
+std::string deriveMinimalWindowsApiIncludeRoot(llvm::StringRef MinimalWindowsApiPath) {
+  if (MinimalWindowsApiPath.empty())
+    return {};
+
+  llvm::SmallString<260> IncludeRoot(MinimalWindowsApiPath);
+  llvm::sys::path::remove_filename(IncludeRoot);
+  if (llvm::sys::path::filename(IncludeRoot).equals_insensitive("Microsoft"))
+    llvm::sys::path::remove_filename(IncludeRoot);
+  return IncludeRoot.str().str();
+}
+
+bool replaySemanticTokenIncludeRoot(CompilerInvocation& Invocation,
+                                    llvm::StringRef IncludeRoot) {
+  if (IncludeRoot.empty())
+    return false;
+
+  auto& HSOpts = Invocation.getHeaderSearchOpts();
+  HSOpts.AddPath(IncludeRoot, frontend::Angled,
+                 /*IsFramework=*/false,
+                 /*IgnoreSysRoot=*/true);
+  return true;
+}
+
+void logSemanticTokenDiag(const llvm::Twine& Message) {
+  if (!isSemanticTokenDiagEnabled())
+    return;
+  llvm::errs() << "[CppInterOpSemanticDiag] " << Message << "\n";
+}
+
+llvm::StringRef getSemanticTokenMacroName(const std::pair<std::string, bool>& Macro) {
+  llvm::StringRef Text(Macro.first);
+  if (Macro.second)
+    return Text.trim();
+
+  size_t EqualsPos = Text.find('=');
+  if (EqualsPos == llvm::StringRef::npos)
+    return Text.trim();
+  return Text.take_front(EqualsPos).trim();
+}
+
+std::string summarizeSemanticTokenMacroPresence(const PreprocessorOptions& PPOpts) {
+  unsigned UndefCount = 0U;
+  std::set<std::string> UniqueNames;
+  bool HasWithEditor = false;
+  bool HasWithEngine = false;
+  bool HasIsProgram = false;
+  bool HasUbtCompiledPlatform = false;
+  bool HasUeBuildDebug = false;
+  bool HasUeBuildDevelopment = false;
+  bool HasUeBuildTest = false;
+  bool HasUeBuildShipping = false;
+
+  for (const auto& Macro : PPOpts.Macros) {
+    if (Macro.second)
+      ++UndefCount;
+
+    llvm::StringRef Name = getSemanticTokenMacroName(Macro);
+    if (Name.empty())
+      continue;
+    UniqueNames.insert(Name.str());
+    HasWithEditor |= Name == "WITH_EDITOR";
+    HasWithEngine |= Name == "WITH_ENGINE";
+    HasIsProgram |= Name == "IS_PROGRAM";
+    HasUbtCompiledPlatform |= Name == "UBT_COMPILED_PLATFORM";
+    HasUeBuildDebug |= Name == "UE_BUILD_DEBUG";
+    HasUeBuildDevelopment |= Name == "UE_BUILD_DEVELOPMENT";
+    HasUeBuildTest |= Name == "UE_BUILD_TEST";
+    HasUeBuildShipping |= Name == "UE_BUILD_SHIPPING";
+  }
+
+  std::string Summary;
+  llvm::raw_string_ostream OS(Summary);
+  OS << " macros=" << PPOpts.Macros.size()
+     << " macro_undefs=" << UndefCount
+     << " macro_unique_names=" << UniqueNames.size()
+     << " has_WITH_EDITOR=" << (HasWithEditor ? 1 : 0)
+     << " has_WITH_ENGINE=" << (HasWithEngine ? 1 : 0)
+     << " has_IS_PROGRAM=" << (HasIsProgram ? 1 : 0)
+     << " has_UBT_COMPILED_PLATFORM=" << (HasUbtCompiledPlatform ? 1 : 0)
+     << " has_UE_BUILD_DEBUG=" << (HasUeBuildDebug ? 1 : 0)
+     << " has_UE_BUILD_DEVELOPMENT=" << (HasUeBuildDevelopment ? 1 : 0)
+     << " has_UE_BUILD_TEST=" << (HasUeBuildTest ? 1 : 0)
+     << " has_UE_BUILD_SHIPPING=" << (HasUeBuildShipping ? 1 : 0);
+  return OS.str();
+}
+
+template <typename IterT>
+void logSemanticTokenDiagEntries(llvm::StringRef Prefix, IterT Begin, IterT End) {
+  if (!isSemanticTokenDiagEnabled())
+    return;
+
+  for (auto It = Begin; It != End; ++It)
+    logSemanticTokenDiag(llvm::Twine(Prefix) + It->second);
+}
+
+SemanticTokenChildProfile getSemanticTokenChildProfile() {
+  static const SemanticTokenChildProfile Profile = []() {
+    const char* Value = std::getenv("CLING_CPPINTEROP_SEMANTIC_CHILD_PROFILE");
+    if (!Value || Value[0] == '\0')
+      return SemanticTokenChildProfile::Clone;
+
+    const llvm::StringRef ProfileName(Value);
+    if (ProfileName.equals_insensitive("inherit-pch") ||
+        ProfileName.equals_insensitive("inherit"))
+      return SemanticTokenChildProfile::InheritPch;
+    if (ProfileName.equals_insensitive("no-pch"))
+      return SemanticTokenChildProfile::NoPch;
+    if (ProfileName.equals_insensitive("no-modules"))
+      return SemanticTokenChildProfile::NoModules;
+    if (ProfileName.equals_insensitive("strict-isolated"))
+      return SemanticTokenChildProfile::StrictIsolated;
+    return SemanticTokenChildProfile::Clone;
+  }();
+  return Profile;
+}
+
+llvm::StringRef getSemanticTokenChildProfileName(SemanticTokenChildProfile Profile) {
+  switch (Profile) {
+  case SemanticTokenChildProfile::InheritPch:
+    return "inherit-pch";
+  case SemanticTokenChildProfile::Clone:
+    return "clone";
+  case SemanticTokenChildProfile::NoPch:
+    return "no-pch";
+  case SemanticTokenChildProfile::NoModules:
+    return "no-modules";
+  case SemanticTokenChildProfile::StrictIsolated:
+    return "strict-isolated";
+  }
+  return "clone";
+}
+
+void sanitizeSemanticTokenInvocation(CompilerInvocation& Invocation,
+                                     SemanticTokenChildProfile Profile) {
+  auto& PPOpts = Invocation.getPreprocessorOpts();
+  auto& HSOpts = Invocation.getHeaderSearchOpts();
+
+  const auto ClearPchState = [&]() {
+    PPOpts.ImplicitPCHInclude.clear();
+    PPOpts.PCHThroughHeader.clear();
+    PPOpts.ChainedIncludes.clear();
+    PPOpts.PrecompiledPreambleBytes = {0U, false};
+    PPOpts.GeneratePreamble = false;
+  };
+
+  const auto ClearModuleState = [&]() {
+    HSOpts.ModuleCachePath.clear();
+    HSOpts.ModuleUserBuildPath.clear();
+    HSOpts.PrebuiltModuleFiles.clear();
+    HSOpts.PrebuiltModulePaths.clear();
+    HSOpts.ImplicitModuleMaps = false;
+    HSOpts.EnablePrebuiltImplicitModules = false;
+  };
+
+  const bool HasInheritedImplicitPch = !PPOpts.ImplicitPCHInclude.empty();
+
+  switch (Profile) {
+  case SemanticTokenChildProfile::InheritPch:
+    break;
+  case SemanticTokenChildProfile::Clone:
+    if (HasInheritedImplicitPch) {
+      logSemanticTokenDiag(
+          llvm::Twine("Clone profile clearing inherited implicit PCH for child parse: ") +
+          PPOpts.ImplicitPCHInclude);
+      ClearPchState();
+    }
+    break;
+  case SemanticTokenChildProfile::NoPch:
+    ClearPchState();
+    break;
+  case SemanticTokenChildProfile::NoModules:
+    ClearModuleState();
+    break;
+  case SemanticTokenChildProfile::StrictIsolated:
+    ClearPchState();
+    ClearModuleState();
+    PPOpts.Includes.clear();
+    PPOpts.MacroIncludes.clear();
+    break;
+  }
+}
+
+void logSemanticTokenInvocationState(llvm::StringRef Label,
+                                     const CompilerInvocation& Invocation) {
+  if (!isSemanticTokenDiagEnabled())
+    return;
+
+  const auto& PPOpts = Invocation.getPreprocessorOpts();
+  const auto& HSOpts = Invocation.getHeaderSearchOpts();
+  logSemanticTokenDiag(llvm::Twine(Label) + " implicit_pch=" +
+                       (PPOpts.ImplicitPCHInclude.empty()
+                            ? llvm::Twine("<empty>")
+                            : llvm::Twine(PPOpts.ImplicitPCHInclude)) +
+                       " pch_through_header=" +
+                       (PPOpts.PCHThroughHeader.empty()
+                            ? llvm::Twine("<empty>")
+                            : llvm::Twine(PPOpts.PCHThroughHeader)) +
+                       " chained_includes=" +
+                       llvm::Twine(PPOpts.ChainedIncludes.size()) +
+                       " includes=" + llvm::Twine(PPOpts.Includes.size()) +
+                       " macro_includes=" +
+                       llvm::Twine(PPOpts.MacroIncludes.size()) +
+                       summarizeSemanticTokenMacroPresence(PPOpts) +
+                       " module_cache_path=" +
+                       (HSOpts.ModuleCachePath.empty()
+                            ? llvm::Twine("<empty>")
+                            : llvm::Twine(HSOpts.ModuleCachePath)) +
+                       " prebuilt_module_paths=" +
+                       llvm::Twine(HSOpts.PrebuiltModulePaths.size()));
+}
+
+unsigned semanticTokenKindPriority(SemanticTokenKind Kind) {
+  switch (Kind) {
+  case SemanticTokenKind::Field:
+    return 0U;
+  case SemanticTokenKind::Parameter:
+    return 1U;
+  case SemanticTokenKind::Variable:
+    return 2U;
+  case SemanticTokenKind::Constructor:
+    return 3U;
+  case SemanticTokenKind::Method:
+    return 4U;
+  case SemanticTokenKind::Function:
+    return 5U;
+  case SemanticTokenKind::TypeAlias:
+    return 6U;
+  case SemanticTokenKind::Template:
+    return 7U;
+  case SemanticTokenKind::Class:
+    return 8U;
+  case SemanticTokenKind::Struct:
+    return 9U;
+  case SemanticTokenKind::Union:
+    return 10U;
+  case SemanticTokenKind::Enum:
+    return 11U;
+  case SemanticTokenKind::Namespace:
+    return 12U;
+  case SemanticTokenKind::Macro:
+    return 13U;
+  case SemanticTokenKind::Unknown:
+    return 14U;
+  }
+
+  return 14U;
+}
+
+SemanticTokenKind toSemanticTokenKind(const NamedDecl* Decl) {
+  if (!Decl)
+    return SemanticTokenKind::Unknown;
+
+  if (const auto* USD = dyn_cast<UsingShadowDecl>(Decl)) {
+    if (const NamedDecl* Target = USD->getTargetDecl())
+      Decl = Target;
+  }
+
+  if (const auto* TD = dyn_cast<TemplateDecl>(Decl)) {
+    if (const NamedDecl* Templated = TD->getTemplatedDecl())
+      Decl = Templated;
+    else
+      return SemanticTokenKind::Template;
+  }
+
+  if (isa<NamespaceDecl, NamespaceAliasDecl, UsingDirectiveDecl>(Decl))
+    return SemanticTokenKind::Namespace;
+  if (isa<CXXConstructorDecl>(Decl))
+    return SemanticTokenKind::Constructor;
+  if (isa<CXXMethodDecl>(Decl))
+    return SemanticTokenKind::Method;
+  if (isa<FunctionDecl>(Decl))
+    return SemanticTokenKind::Function;
+  if (isa<FieldDecl, IndirectFieldDecl>(Decl))
+    return SemanticTokenKind::Field;
+  if (isa<ParmVarDecl>(Decl))
+    return SemanticTokenKind::Parameter;
+  if (isa<TypeAliasDecl, TypeAliasTemplateDecl, TypedefNameDecl>(Decl))
+    return SemanticTokenKind::TypeAlias;
+  if (isa<TemplateTypeParmDecl, TemplateTemplateParmDecl, NonTypeTemplateParmDecl,
+          ClassTemplateDecl, FunctionTemplateDecl, VarTemplateDecl>(Decl))
+    return SemanticTokenKind::Template;
+  if (isa<EnumDecl, EnumConstantDecl>(Decl))
+    return SemanticTokenKind::Enum;
+  if (const auto* RD = dyn_cast<RecordDecl>(Decl)) {
+    switch (RD->getTagKind()) {
+    case TagTypeKind::Struct:
+      return SemanticTokenKind::Struct;
+    case TagTypeKind::Union:
+      return SemanticTokenKind::Union;
+    case TagTypeKind::Class:
+      return SemanticTokenKind::Class;
+    case TagTypeKind::Enum:
+      return SemanticTokenKind::Enum;
+    case TagTypeKind::Interface:
+      return SemanticTokenKind::Class;
+    }
+  }
+  if (isa<VarDecl, BindingDecl>(Decl))
+    return SemanticTokenKind::Variable;
+  return SemanticTokenKind::Unknown;
+}
+
+struct SemanticTokenRecord {
+  unsigned line = 1U;
+  unsigned column = 1U;
+  unsigned length = 0U;
+  SemanticTokenKind kind = SemanticTokenKind::Unknown;
+  std::string spelling;
+  std::string qualifiedName;
+
+  bool contains(unsigned Line, unsigned Column) const {
+    return line == Line && Column >= column && Column < (column + length);
+  }
+};
+
+bool isBetterSymbolMatch(const SemanticTokenRecord& Candidate,
+                         const SemanticTokenRecord& CurrentBest,
+                         unsigned RequestedColumn) {
+  const bool CandidateStartsAtCursor = Candidate.column == RequestedColumn;
+  const bool BestStartsAtCursor = CurrentBest.column == RequestedColumn;
+  if (CandidateStartsAtCursor != BestStartsAtCursor)
+    return CandidateStartsAtCursor;
+
+  if (Candidate.length != CurrentBest.length)
+    return Candidate.length < CurrentBest.length;
+
+  const unsigned CandidatePriority = semanticTokenKindPriority(Candidate.kind);
+  const unsigned BestPriority = semanticTokenKindPriority(CurrentBest.kind);
+  if (CandidatePriority != BestPriority)
+    return CandidatePriority < BestPriority;
+
+  if (Candidate.column != CurrentBest.column)
+    return Candidate.column > CurrentBest.column;
+
+  return Candidate.qualifiedName.size() > CurrentBest.qualifiedName.size();
+}
+
+class SemanticTokenExternalSource : public clang::ExternalASTSource {
+public:
+  SemanticTokenExternalSource(ASTContext& ChildASTCtxt, FileManager& ChildFM,
+                              ASTContext& ParentASTCtxt, FileManager& ParentFM)
+      : ChildTUDeclCtxt(ChildASTCtxt.getTranslationUnitDecl()),
+        ParentASTCtxt(ParentASTCtxt),
+        ParentTUDeclCtxt(ParentASTCtxt.getTranslationUnitDecl()),
+        Importer(std::make_unique<ASTImporter>(ChildASTCtxt, ChildFM,
+                                               ParentASTCtxt, ParentFM,
+                                               /*MinimalImport=*/true)) {}
+
+  bool FindExternalVisibleDeclsByName(const DeclContext* DC,
+                                      DeclarationName Name,
+                                      const DeclContext* OriginalDC) override {
+    (void)OriginalDC;
+
+    const DeclContext* ChildLookupContext =
+        DC ? DC->getPrimaryContext() : ChildTUDeclCtxt;
+    const DeclContext* ParentLookupContext =
+        findMatchingParentDeclContext(ChildLookupContext);
+
+    IdentifierTable& ParentIdTable = ParentASTCtxt.Idents;
+    auto ParentDeclName =
+        DeclarationName(&(ParentIdTable.get(Name.getAsString())));
+
+    DeclContext::lookup_result ParentLookup =
+        const_cast<DeclContext*>(ParentLookupContext)->lookup(ParentDeclName);
+    if (ParentLookup.empty()) {
+      SetNoExternalVisibleDeclsForName(ChildLookupContext, Name);
+      return false;
+    }
+
+    llvm::SmallVector<NamedDecl*, 8> ImportedDecls;
+    std::set<const CXXRecordDecl*> ImportedRecordContexts;
+    std::string RepresentativeParentSourcePath;
+    const auto ShouldSkipParentDecl = [&](const Decl* ParentDecl) {
+      if (!shouldSkipSemanticTokenWindowsExternalDecls() || !ParentDecl)
+        return false;
+      std::string SourcePath = getSemanticTokenDeclSourcePath(
+          ParentDecl, ParentASTCtxt.getSourceManager());
+      const bool ShouldSkip = isSemanticTokenWindowsDeclPath(SourcePath);
+      if (ShouldSkip)
+        logSemanticTokenDiag(llvm::Twine("Skip external decl name=") +
+                             cast<NamedDecl>(ParentDecl)->getNameAsString() +
+                             " path=" + SourcePath);
+      return ShouldSkip;
+    };
+    std::function<CXXRecordDecl*(const CXXRecordDecl*)> ImportRecordDefinition =
+        [&](const CXXRecordDecl* ParentRecord) -> CXXRecordDecl* {
+      if (!ParentRecord)
+        return nullptr;
+
+      if (ShouldSkipParentDecl(ParentRecord))
+        return nullptr;
+
+      if (const auto* Definition = ParentRecord->getDefinition())
+        ParentRecord = Definition;
+
+      if (ShouldSkipParentDecl(ParentRecord))
+        return nullptr;
+
+      if (!ImportedRecordContexts.insert(ParentRecord).second) {
+        auto ImportedRecordOrErr = Importer->Import(ParentRecord);
+        if (!ImportedRecordOrErr) {
+          llvm::consumeError(ImportedRecordOrErr.takeError());
+          return nullptr;
+        }
+
+        const Decl* ImportedDecl = *ImportedRecordOrErr;
+        return const_cast<CXXRecordDecl*>(dyn_cast<CXXRecordDecl>(ImportedDecl));
+      }
+
+      auto ImportedRecordOrErr = Importer->Import(ParentRecord);
+      if (!ImportedRecordOrErr) {
+        llvm::consumeError(ImportedRecordOrErr.takeError());
+        return nullptr;
+      }
+
+      const Decl* ImportedDecl = *ImportedRecordOrErr;
+      auto* ImportedRecord = const_cast<CXXRecordDecl*>(
+          dyn_cast<CXXRecordDecl>(ImportedDecl));
+      if (!ImportedRecord)
+        return nullptr;
+
+      if (auto Err =
+              Importer->ImportDefinition(const_cast<CXXRecordDecl*>(ParentRecord))) {
+        consumeError(std::move(Err));
+        return ImportedRecord;
+      }
+
+      ImportedRecord->setHasLoadedFieldsFromExternalStorage(true);
+      ImportedRecord->setHasExternalVisibleStorage(true);
+
+      if (const auto* Definition = ParentRecord->getDefinition()) {
+        for (const auto& Base : Definition->bases()) {
+          if (const auto* BaseRecord = Base.getType()->getAsCXXRecordDecl())
+            ImportRecordDefinition(BaseRecord);
+        }
+      }
+
+      return ImportedRecord;
+    };
+
+    const auto ImportReferencedRecordDefinition = [&](const NamedDecl* ParentDecl) {
+      const auto* Value = dyn_cast<ValueDecl>(ParentDecl);
+      if (!Value)
+        return;
+
+      QualType ValueType = Value->getType();
+      if (ValueType.isNull())
+        return;
+
+      if (ValueType->isPointerType())
+        ValueType = ValueType->getPointeeType();
+
+      const auto* Record = ValueType->getAsCXXRecordDecl();
+      CXXRecordDecl* ImportedRecord = ImportRecordDefinition(Record);
+      (void)ImportedRecord;
+    };
+
+    for (NamedDecl* ParentDecl : ParentLookup) {
+      if (ShouldSkipParentDecl(ParentDecl))
+        continue;
+
+      if (RepresentativeParentSourcePath.empty())
+        RepresentativeParentSourcePath = getSemanticTokenDeclSourcePath(
+            ParentDecl, ParentASTCtxt.getSourceManager());
+
+      auto DeclOrErr = Importer->Import(ParentDecl);
+      if (!DeclOrErr) {
+        llvm::consumeError(DeclOrErr.takeError());
+        continue;
+      }
+
+      auto* ImportedNamedDecl = dyn_cast<NamedDecl>(*DeclOrErr);
+      if (!ImportedNamedDecl)
+        continue;
+
+      ImportedDecls.push_back(ImportedNamedDecl);
+
+      if (auto* ImportedRecord = dyn_cast<CXXRecordDecl>(ImportedNamedDecl)) {
+        ImportedRecord = ImportRecordDefinition(cast<CXXRecordDecl>(ParentDecl));
+        if (!ImportedRecord)
+          continue;
+        continue;
+      }
+
+      ImportReferencedRecordDefinition(ParentDecl);
+    }
+
+    if (ImportedDecls.empty()) {
+      SetNoExternalVisibleDeclsForName(ChildLookupContext, Name);
+      return false;
+    }
+
+    SetExternalVisibleDeclsForName(ChildLookupContext, Name, ImportedDecls);
+    logSemanticTokenDiag(llvm::Twine("Imported external decls for name=") +
+                         Name.getAsString() + " count=" +
+                         llvm::Twine(ImportedDecls.size()) + " path=" +
+                         (RepresentativeParentSourcePath.empty()
+                              ? llvm::Twine("<unknown>")
+                              : llvm::Twine(RepresentativeParentSourcePath)));
+    return true;
+  }
+
+  void completeVisibleDeclsMap(const clang::DeclContext* ChildDeclContext) override {
+    assert(ChildDeclContext && ChildDeclContext == ChildTUDeclCtxt &&
+           "No child decl context!");
+
+    if (!ChildDeclContext->hasExternalVisibleStorage())
+      return;
+
+    for (auto* DeclCtxt = ParentTUDeclCtxt; DeclCtxt != nullptr;
+         DeclCtxt = DeclCtxt->getPreviousDecl()) {
+      for (auto& IDeclContext : DeclCtxt->decls()) {
+        if (!llvm::isa<NamedDecl>(IDeclContext))
+          continue;
+
+        NamedDecl* Decl = llvm::cast<NamedDecl>(IDeclContext);
+        if (shouldSkipSemanticTokenWindowsExternalDecls() &&
+            isSemanticTokenWindowsDeclPath(getSemanticTokenDeclSourcePath(
+                Decl, ParentASTCtxt.getSourceManager())))
+          continue;
+
+        auto DeclOrErr = Importer->Import(Decl);
+        if (!DeclOrErr) {
+          llvm::consumeError(DeclOrErr.takeError());
+          continue;
+        }
+
+        if (!llvm::isa<NamedDecl>(*DeclOrErr))
+          continue;
+
+        NamedDecl* ImportedNamedDecl = llvm::cast<NamedDecl>(*DeclOrErr);
+        SetExternalVisibleDeclsForName(ChildDeclContext,
+                                       ImportedNamedDecl->getDeclName(),
+                                       ImportedNamedDecl);
+
+        if (!llvm::isa<CXXRecordDecl>(ImportedNamedDecl))
+          continue;
+
+        auto* Record = llvm::cast<CXXRecordDecl>(ImportedNamedDecl);
+        if (auto Err = Importer->ImportDefinition(Decl)) {
+          consumeError(std::move(Err));
+          continue;
+        }
+
+        Record->setHasLoadedFieldsFromExternalStorage(true);
+        for (auto* Method : Record->methods())
+          SetExternalVisibleDeclsForName(ChildDeclContext,
+                                         Method->getDeclName(), Method);
+      }
+      const_cast<clang::DeclContext*>(ChildDeclContext)
+          ->setHasExternalLexicalStorage(false);
+    }
+  }
+
+private:
+  const DeclContext* findMatchingParentDeclContext(const DeclContext* ChildDC) const {
+    if (!ChildDC || ChildDC == ChildTUDeclCtxt || ChildDC->isTranslationUnit())
+      return ParentTUDeclCtxt;
+
+    const auto* ChildNamedDecl = dyn_cast<NamedDecl>(ChildDC);
+    if (!ChildNamedDecl || ChildNamedDecl->getName().empty())
+      return ParentTUDeclCtxt;
+
+    IdentifierTable& ParentIdTable = ParentASTCtxt.Idents;
+    DeclarationName ParentDeclName(
+        &(ParentIdTable.get(ChildNamedDecl->getNameAsString())));
+    const std::string QualifiedName = ChildNamedDecl->getQualifiedNameAsString();
+    for (NamedDecl* ParentDecl : ParentTUDeclCtxt->lookup(ParentDeclName)) {
+      const auto* ParentContext = dyn_cast<DeclContext>(ParentDecl);
+      if (!ParentContext)
+        continue;
+      if (ParentDecl->getQualifiedNameAsString() == QualifiedName)
+        return ParentContext->getPrimaryContext();
+    }
+
+    return ParentTUDeclCtxt;
+  }
+
+  TranslationUnitDecl* ChildTUDeclCtxt;
+  ASTContext& ParentASTCtxt;
+  TranslationUnitDecl* ParentTUDeclCtxt;
+  std::unique_ptr<ASTImporter> Importer;
+};
+
+class SemanticTokenCollector : public RecursiveASTVisitor<SemanticTokenCollector> {
+public:
+  SemanticTokenCollector(SourceManager& SM, const LangOptions& LangOpts,
+                         unsigned LineOffset, unsigned ColumnOffset)
+      : SM(SM), LangOpts(LangOpts), MainFile(SM.getMainFileID()),
+        LineOffset(LineOffset), ColumnOffset(ColumnOffset) {}
+
+  const std::vector<SemanticTokenRecord>& tokens() const { return Tokens; }
+
+  bool VisitNamedDecl(NamedDecl* Decl) {
+    if (!Decl || isa<UsingShadowDecl>(Decl))
+      return true;
+    addToken(Decl->getLocation(), Decl->getNameAsString(),
+             Decl->getQualifiedNameAsString(), toSemanticTokenKind(Decl));
+    return true;
+  }
+
+  bool VisitDeclRefExpr(DeclRefExpr* Expr) {
+    if (!Expr)
+      return true;
+    if (const auto* ND = dyn_cast_or_null<NamedDecl>(Expr->getFoundDecl()))
+      addToken(Expr->getLocation(), Expr->getNameInfo().getAsString(),
+               ND->getQualifiedNameAsString(), toSemanticTokenKind(ND));
+    return true;
+  }
+
+  bool VisitMemberExpr(MemberExpr* Expr) {
+    if (!Expr)
+      return true;
+    if (const auto* ND = dyn_cast_or_null<NamedDecl>(Expr->getMemberDecl()))
+      addToken(Expr->getMemberLoc(), ND->getNameAsString(),
+               ND->getQualifiedNameAsString(), toSemanticTokenKind(ND));
+    return true;
+  }
+
+  bool VisitTagTypeLoc(TagTypeLoc TL) {
+    if (const auto* TD = TL.getDecl())
+      addToken(TL.getNameLoc(), TD->getNameAsString(),
+               TD->getQualifiedNameAsString(), toSemanticTokenKind(TD));
+    return true;
+  }
+
+  bool VisitTypedefTypeLoc(TypedefTypeLoc TL) {
+    if (const auto* TD = TL.getTypePtr()->getDecl())
+      addToken(TL.getNameLoc(), TD->getNameAsString(),
+               TD->getQualifiedNameAsString(), toSemanticTokenKind(TD));
+    return true;
+  }
+
+  bool VisitTemplateSpecializationTypeLoc(TemplateSpecializationTypeLoc TL) {
+    if (TemplateDecl* TD = TL.getTypePtr()->getTemplateName().getAsTemplateDecl())
+      addToken(TL.getTemplateNameLoc(), TD->getNameAsString(),
+               TD->getQualifiedNameAsString(), SemanticTokenKind::Template);
+    return true;
+  }
+
+  bool VisitNestedNameSpecifierLoc(NestedNameSpecifierLoc Loc) {
+    NestedNameSpecifier NNS = Loc.getNestedNameSpecifier();
+    if (!NNS)
+      return true;
+    if (NNS.getKind() == NestedNameSpecifier::Kind::Namespace) {
+      if (const auto* ND = NNS.getAsNamespaceAndPrefix().Namespace)
+        addToken(Loc.getLocalBeginLoc(), ND->getNameAsString(),
+                 ND->getQualifiedNameAsString(), SemanticTokenKind::Namespace);
+    }
+    return true;
+  }
+
+private:
+  void addToken(SourceLocation Loc, llvm::StringRef Spelling,
+                llvm::StringRef QualifiedName, SemanticTokenKind Kind) {
+    if (Kind == SemanticTokenKind::Unknown || Spelling.empty() || Loc.isInvalid())
+      return;
+
+    Loc = SM.getSpellingLoc(Loc);
+    if (!Loc.isValid() || SM.getFileID(Loc) != MainFile)
+      return;
+
+    PresumedLoc PLoc = SM.getPresumedLoc(Loc);
+    if (PLoc.isInvalid())
+      return;
+
+    unsigned Line = PLoc.getLine() + LineOffset;
+    unsigned Column = PLoc.getColumn();
+    if (PLoc.getLine() == 1)
+      Column += ColumnOffset;
+
+    unsigned Length = Lexer::MeasureTokenLength(Loc, SM, LangOpts);
+    if (Length == 0U)
+      Length = static_cast<unsigned>(Spelling.size());
+
+    SemanticTokenRecord Token;
+    Token.line = Line;
+    Token.column = Column;
+    Token.length = Length;
+    Token.kind = Kind;
+    Token.spelling = Spelling.str();
+    Token.qualifiedName = QualifiedName.str();
+    Tokens.push_back(std::move(Token));
+  }
+
+  SourceManager& SM;
+  const LangOptions& LangOpts;
+  FileID MainFile;
+  unsigned LineOffset;
+  unsigned ColumnOffset;
+  std::vector<SemanticTokenRecord> Tokens;
+};
+
+class SemanticTokenASTConsumer : public ASTConsumer {
+public:
+  SemanticTokenASTConsumer(std::vector<SemanticTokenRecord>& Tokens,
+                           unsigned LineOffset, unsigned ColumnOffset)
+      : Tokens(Tokens), LineOffset(LineOffset), ColumnOffset(ColumnOffset) {}
+
+  void HandleTranslationUnit(ASTContext& Context) override {
+    SemanticTokenCollector Collector(Context.getSourceManager(),
+                                     Context.getLangOpts(),
+                                     LineOffset, ColumnOffset);
+    Collector.TraverseDecl(Context.getTranslationUnitDecl());
+    Tokens = Collector.tokens();
+  }
+
+private:
+  std::vector<SemanticTokenRecord>& Tokens;
+  unsigned LineOffset;
+  unsigned ColumnOffset;
+};
+
+static std::vector<SemanticTokenRecord>
+collectSemanticTokensWithChildCompiler(CppInterpWrapper& Wrapper, const char* Code,
+                                       const char* VirtualFileName,
+                                       unsigned LineOffset,
+                                       unsigned ColumnOffset) {
+  std::vector<SemanticTokenRecord> Tokens;
+  if (!Code || !Code[0]) {
+    logSemanticTokenDiag("Skip child parse: empty code input");
+    return Tokens;
+  }
+
+  const llvm::StringRef CodeRef(Code);
+
+  auto* ParentCI =
+      const_cast<CompilerInstance*>(getInterp(Wrapper).getCompilerInstance());
+  if (!ParentCI) {
+    logSemanticTokenDiag("Skip child parse: parent compiler instance is null");
+    return Tokens;
+  }
+
+  std::string FileName =
+      (VirtualFileName && VirtualFileName[0]) ? VirtualFileName : "input.cc";
+  const SemanticTokenChildProfile ChildProfile = getSemanticTokenChildProfile();
+  logSemanticTokenDiag(llvm::Twine("Begin child parse file=") + FileName +
+                       " code_len=" + llvm::Twine(CodeRef.size()) +
+                       " profile=" + getSemanticTokenChildProfileName(ChildProfile) +
+                       " line_offset=" + llvm::Twine(LineOffset) +
+                       " column_offset=" + llvm::Twine(ColumnOffset));
+  logSemanticTokenInvocationState("parent invocation",
+                                  ParentCI->getInvocation());
+  const std::string ParentImplicitPchPath =
+      ParentCI->getInvocation().getPreprocessorOpts().ImplicitPCHInclude;
+
+  auto Invocation =
+      std::make_shared<CompilerInvocation>(ParentCI->getInvocation());
+  sanitizeSemanticTokenInvocation(*Invocation, ChildProfile);
+  if (shouldReplaySemanticTokenBuildGlobalDefines()) {
+    const std::string PchHeaderPath =
+        derivePchHeaderPath(ParentImplicitPchPath);
+    const std::string BuildGlobalDefinesPath =
+        extractBuildGlobalDefinesPathFromPchHeader(PchHeaderPath);
+    const bool AddedMacroInclude = replayBuildGlobalDefinesAsMacroInclude(
+        *Invocation, BuildGlobalDefinesPath);
+    logSemanticTokenDiag(
+        llvm::Twine("Replay BuildGlobalDefines macro include pch_header=") +
+        (PchHeaderPath.empty() ? llvm::Twine("<missing>")
+                               : llvm::Twine(PchHeaderPath)) +
+        " build_global_defines=" +
+        (BuildGlobalDefinesPath.empty() ? llvm::Twine("<missing>")
+                                        : llvm::Twine(BuildGlobalDefinesPath)) +
+        " added=" + llvm::Twine(AddedMacroInclude ? 1 : 0));
+  }
+  if (shouldReplaySemanticTokenMinimalWindowsApi()) {
+    const std::string PchHeaderPath =
+        derivePchHeaderPath(ParentImplicitPchPath);
+    const std::string MinimalWindowsApiPath =
+        extractMinimalWindowsApiPathFromPchHeader(PchHeaderPath);
+    std::string ResolvedMinimalWindowsApiPath =
+        resolveSemanticTokenReplayIncludePath(*ParentCI, MinimalWindowsApiPath);
+    if (ResolvedMinimalWindowsApiPath == MinimalWindowsApiPath) {
+      std::string ResolvedFromRsp = resolveSemanticTokenReplayIncludePathFromRsp(
+          PchHeaderPath, MinimalWindowsApiPath);
+      if (!ResolvedFromRsp.empty())
+        ResolvedMinimalWindowsApiPath = std::move(ResolvedFromRsp);
+    }
+    unsigned MinimalWindowsApiFilteredKeptLines = 0U;
+    unsigned MinimalWindowsApiFilteredDroppedLines = 0U;
+    std::string EffectiveMinimalWindowsApiPath = ResolvedMinimalWindowsApiPath;
+    if (shouldReplaySemanticTokenMinimalWindowsApiPpOnly()) {
+      std::string PpOnlyPath = createSemanticTokenMinimalWindowsApiPpOnlyReplay(
+          ResolvedMinimalWindowsApiPath, MinimalWindowsApiFilteredKeptLines,
+          MinimalWindowsApiFilteredDroppedLines);
+      if (!PpOnlyPath.empty())
+        EffectiveMinimalWindowsApiPath = std::move(PpOnlyPath);
+    } else if (shouldReplaySemanticTokenMinimalWindowsApiDeclOnly()) {
+      std::string DeclOnlyPath =
+          createSemanticTokenMinimalWindowsApiDeclOnlyReplay(
+              ResolvedMinimalWindowsApiPath, MinimalWindowsApiFilteredKeptLines,
+              MinimalWindowsApiFilteredDroppedLines);
+      if (!DeclOnlyPath.empty())
+        EffectiveMinimalWindowsApiPath = std::move(DeclOnlyPath);
+    }
+    const bool UsePpOnlyMinimalWindowsApi =
+        shouldReplaySemanticTokenMinimalWindowsApiPpOnly() &&
+        EffectiveMinimalWindowsApiPath != ResolvedMinimalWindowsApiPath;
+    const bool UseDeclOnlyMinimalWindowsApi =
+        shouldReplaySemanticTokenMinimalWindowsApiDeclOnly() &&
+        EffectiveMinimalWindowsApiPath != ResolvedMinimalWindowsApiPath;
+    const std::string MinimalWindowsApiIncludeRoot =
+        (UsePpOnlyMinimalWindowsApi || UseDeclOnlyMinimalWindowsApi)
+            ? std::string()
+            : deriveMinimalWindowsApiIncludeRoot(ResolvedMinimalWindowsApiPath);
+    const bool AddedIncludeRoot = (UsePpOnlyMinimalWindowsApi ||
+                                  UseDeclOnlyMinimalWindowsApi)
+                                      ? false
+                                      : replaySemanticTokenIncludeRoot(
+                                            *Invocation,
+                                            MinimalWindowsApiIncludeRoot);
+    const bool AddedInclude = replaySemanticTokenInclude(
+        *Invocation, EffectiveMinimalWindowsApiPath);
+    logSemanticTokenDiag(
+        llvm::Twine("Replay MinimalWindowsApi include pch_header=") +
+        (PchHeaderPath.empty() ? llvm::Twine("<missing>")
+                               : llvm::Twine(PchHeaderPath)) +
+        " include=" +
+        (MinimalWindowsApiPath.empty() ? llvm::Twine("<missing>")
+                                       : llvm::Twine(MinimalWindowsApiPath)) +
+        " resolved=" +
+        (ResolvedMinimalWindowsApiPath.empty()
+             ? llvm::Twine("<missing>")
+             : llvm::Twine(ResolvedMinimalWindowsApiPath)) +
+        " effective=" +
+        (EffectiveMinimalWindowsApiPath.empty()
+             ? llvm::Twine("<missing>")
+             : llvm::Twine(EffectiveMinimalWindowsApiPath)) +
+        " pp_only=" + llvm::Twine(UsePpOnlyMinimalWindowsApi ? 1 : 0) +
+        " decl_only=" + llvm::Twine(UseDeclOnlyMinimalWindowsApi ? 1 : 0) +
+        " decl_slice=" +
+        (getSemanticTokenMinimalWindowsApiDeclSlice().empty()
+             ? llvm::Twine("<full>")
+             : llvm::Twine(getSemanticTokenMinimalWindowsApiDeclSlice())) +
+        " kept_lines=" + llvm::Twine(MinimalWindowsApiFilteredKeptLines) +
+        " dropped_lines=" + llvm::Twine(MinimalWindowsApiFilteredDroppedLines) +
+        " include_root=" +
+        (MinimalWindowsApiIncludeRoot.empty()
+             ? llvm::Twine("<missing>")
+             : llvm::Twine(MinimalWindowsApiIncludeRoot)) +
+        " root_added=" + llvm::Twine(AddedIncludeRoot ? 1 : 0) +
+        " added=" + llvm::Twine(AddedInclude ? 1 : 0));
+  }
+  if (shouldReplaySemanticTokenPchApiMacros()) {
+    const std::string PchHeaderPath =
+        derivePchHeaderPath(ParentImplicitPchPath);
+    const unsigned ReplayedCount = replayPchApiMacros(*Invocation,
+                                                      PchHeaderPath);
+    logSemanticTokenDiag(
+        llvm::Twine("Replay PCH API macros pch_header=") +
+        (PchHeaderPath.empty() ? llvm::Twine("<missing>")
+                               : llvm::Twine(PchHeaderPath)) +
+        " count=" + llvm::Twine(ReplayedCount));
+  }
+  logSemanticTokenInvocationState("child invocation", *Invocation);
+  Invocation->getFrontendOpts().Inputs.clear();
+  Invocation->getFrontendOpts().CodeCompletionAt = {};
+  Invocation->getFrontendOpts().Inputs.emplace_back(
+      FileName, Language::CXX, InputKind::Source);
+
+  auto ChildCI = std::make_unique<CompilerInstance>(
+      std::move(Invocation), ParentCI->getPCHContainerOperations());
+  auto* DiagBuffer = new TextDiagnosticBuffer();
+  ChildCI->createDiagnostics(DiagBuffer, /*ShouldOwnClient=*/true);
+  if (ParentCI->hasVirtualFileSystem())
+    ChildCI->setVirtualFileSystem(ParentCI->getVirtualFileSystemPtr());
+  else
+    ChildCI->createVirtualFileSystem();
+  ChildCI->createFileManager();
+  ChildCI->createSourceManager();
+
+  if (!ChildCI->createTarget()) {
+    logSemanticTokenDiag("Skip child parse: createTarget failed");
+    return Tokens;
+  }
+
+  ChildCI->createPreprocessor(TU_Complete);
+  ChildCI->createASTContext();
+
+   auto ASTExternalSource = llvm::makeIntrusiveRefCnt<SemanticTokenExternalSource>(
+      ChildCI->getASTContext(), ChildCI->getFileManager(),
+      ParentCI->getASTContext(), ParentCI->getFileManager());
+  ChildCI->getASTContext().setExternalSource(ASTExternalSource);
+  ChildCI->getASTContext().getTranslationUnitDecl()->setHasExternalVisibleStorage(
+      true);
+
+  if (shouldPreloadSemanticTokenLookups()) {
+    unsigned LookupCount = 0U;
+    for (auto It = ChildCI->getASTContext().getTranslationUnitDecl()->lookups().begin();
+         It != ChildCI->getASTContext().getTranslationUnitDecl()->lookups().end();
+         ++It)
+      ++LookupCount;
+    logSemanticTokenDiag(llvm::Twine("Preloaded child TU lookups count=") +
+                         llvm::Twine(LookupCount));
+  }
+
+  auto& SM = ChildCI->getSourceManager();
+  FileID DraftFile =
+      SM.createFileID(llvm::MemoryBuffer::getMemBufferCopy(Code, FileName));
+  SM.setMainFileID(DraftFile);
+
+  ChildCI->setASTConsumer(std::make_unique<SemanticTokenASTConsumer>(
+      Tokens, LineOffset, ColumnOffset));
+
+  ChildCI->createSema(TU_Complete, nullptr);
+  logSemanticTokenDiag("Invoke ParseAST");
+  ParseAST(ChildCI->getSema(), ChildCI->getFrontendOpts().ShowStats,
+           ChildCI->getFrontendOpts().SkipFunctionBodies);
+
+  unsigned ErrorCount = 0U;
+  unsigned WarningCount = 0U;
+  unsigned NoteCount = 0U;
+  for (auto It = DiagBuffer->err_begin(); It != DiagBuffer->err_end(); ++It)
+    ++ErrorCount;
+  for (auto It = DiagBuffer->warn_begin(); It != DiagBuffer->warn_end(); ++It)
+    ++WarningCount;
+  for (auto It = DiagBuffer->note_begin(); It != DiagBuffer->note_end(); ++It)
+    ++NoteCount;
+
+  logSemanticTokenDiagEntries("error: ", DiagBuffer->err_begin(),
+                              DiagBuffer->err_end());
+  logSemanticTokenDiagEntries("warning: ", DiagBuffer->warn_begin(),
+                              DiagBuffer->warn_end());
+  logSemanticTokenDiagEntries("note: ", DiagBuffer->note_begin(),
+                              DiagBuffer->note_end());
+
+  logSemanticTokenDiag(llvm::Twine("ParseAST completed tokens=") +
+                       llvm::Twine(Tokens.size()) + " errors=" +
+                       llvm::Twine(ErrorCount) + " warnings=" +
+                       llvm::Twine(WarningCount) + " notes=" +
+                       llvm::Twine(NoteCount));
+
+  std::sort(Tokens.begin(), Tokens.end(), [](const SemanticTokenRecord& L,
+                                             const SemanticTokenRecord& R) {
+    if (L.line != R.line)
+      return L.line < R.line;
+    if (L.column != R.column)
+      return L.column < R.column;
+    if (L.length != R.length)
+      return L.length < R.length;
+    return static_cast<int>(L.kind) < static_cast<int>(R.kind);
+  });
+  Tokens.erase(std::unique(Tokens.begin(), Tokens.end(),
+                           [](const SemanticTokenRecord& L,
+                              const SemanticTokenRecord& R) {
+                             return L.line == R.line && L.column == R.column &&
+                                    L.length == R.length && L.kind == R.kind &&
+                                    L.spelling == R.spelling;
+                           }),
+               Tokens.end());
+  return Tokens;
+}
+
+static std::vector<SemanticTokenRecord>
+collectSemanticTokens(CppInterpWrapper& Wrapper, const char* Code,
+                      const char* VirtualFileName,
+                      unsigned LineOffset, unsigned ColumnOffset) {
+  std::lock_guard<std::recursive_mutex> Guard(getSemanticTokenMutex());
+  return collectSemanticTokensWithChildCompiler(Wrapper, Code, VirtualFileName,
+                                                LineOffset, ColumnOffset);
+}
+
+} // namespace
+
+void CppInterpWrapper::GetSemanticTokensForCode(
+    CppCallback<void(const SemanticTokenInfo*, size_t)> callback,
+    const char* code,
+    const char* virtual_file_name,
+    unsigned line_offset,
+    unsigned column_offset) {
+  if (!callback)
+    return;
+
+  std::vector<SemanticTokenRecord> Collected =
+      collectSemanticTokens(*this, code, virtual_file_name, line_offset,
+                            column_offset);
+  logSemanticTokenDiag(llvm::Twine("GetSemanticTokensForCode returning_count=") +
+                       llvm::Twine(Collected.size()));
+  std::vector<SemanticTokenInfo> Results;
+  Results.reserve(Collected.size());
+  for (const SemanticTokenRecord& Token : Collected) {
+    SemanticTokenInfo Info;
+    Info.line = Token.line;
+    Info.column = Token.column;
+    Info.length = Token.length;
+    Info.kind = Token.kind;
+    Info.spelling = Token.spelling.c_str();
+    Results.push_back(Info);
+  }
+  callback(Results.data(), Results.size());
+}
+
+void CppInterpWrapper::GetSymbolInfoAt(
+    CppCallback<void(const SymbolLocationInfo&)> callback,
+    const char* code,
+    unsigned line,
+    unsigned column,
+    const char* virtual_file_name) {
+  if (!callback)
+    return;
+
+  SymbolLocationInfo EmptyResult{};
+  if (!code || !code[0] || line == 0U || column == 0U) {
+    callback(EmptyResult);
+    return;
+  }
+
+  std::vector<SemanticTokenRecord> Collected =
+      collectSemanticTokens(*this, code, virtual_file_name, 0U, 0U);
+  const SemanticTokenRecord* Best = nullptr;
+  for (const SemanticTokenRecord& Token : Collected) {
+    if (!Token.contains(line, column))
+      continue;
+    if (!Best || isBetterSymbolMatch(Token, *Best, column))
+      Best = &Token;
+  }
+
+  if (!Best) {
+    callback(EmptyResult);
+    return;
+  }
+
+  SymbolLocationInfo Info;
+  Info.line = Best->line;
+  Info.column = Best->column;
+  Info.kind = Best->kind;
+  Info.spelling = Best->spelling.c_str();
+  Info.qualified_name =
+      Best->qualifiedName.empty() ? nullptr : Best->qualifiedName.c_str();
+  callback(Info);
+}
+
+static void insertTargetAndModeArgs(const clang::driver::ParsedClangName &NameParts,
+                                    SmallVectorImpl<const char *> &ArgVector,
+                                    llvm::StringSet<> &SavedStrings) {
+  int InsertionPoint = 0;
+  if (ArgVector.size() > 0)
+    ++InsertionPoint;
+
+  if (NameParts.DriverMode) {
+    ArgVector.insert(ArgVector.begin() + InsertionPoint,
+                     GetStableCStr(SavedStrings, NameParts.DriverMode));
+  }
+
+  if (NameParts.TargetIsValid) {
+    const char *arr[] = {"-target", GetStableCStr(SavedStrings,
+                                                  NameParts.TargetPrefix)};
+    ArgVector.insert(ArgVector.begin() + InsertionPoint,
+                     std::begin(arr), std::end(arr));
+  }
+}
+
+int cc1_main(ArrayRef<const char *> Argv, const char *Argv0, void *MainAddr) {
+  IntrusiveRefCntPtr<DiagnosticIDs> DiagID = DiagnosticIDs::create();
+
+  auto PCHOps = std::make_shared<PCHContainerOperations>();
+  PCHOps->registerWriter(std::make_unique<ObjectFilePCHContainerWriter>());
+  PCHOps->registerReader(std::make_unique<ObjectFilePCHContainerReader>());
+
+  llvm::InitializeAllTargets();
+  llvm::InitializeAllTargetMCs();
+  llvm::InitializeAllAsmPrinters();
+  llvm::InitializeAllAsmParsers();
+
+  DiagnosticOptions DiagOpts;
+  TextDiagnosticBuffer *DiagsBuffer = new TextDiagnosticBuffer;
+  DiagnosticsEngine Diags(DiagID, DiagOpts, DiagsBuffer);
+
+  if (find(Argv, StringRef("-Rround-trip-cc1-args")) != Argv.end())
+    Diags.setSeverity(diag::remark_cc1_round_trip_generated,
+                      diag::Severity::Remark, {});
+
+  auto Invocation = std::make_shared<CompilerInvocation>();
+  bool Success =
+      CompilerInvocation::CreateFromArgs(*Invocation, Argv, Diags, Argv0);
+
+  auto Clang = std::make_unique<CompilerInstance>(std::move(Invocation),
+                                                  std::move(PCHOps));
+
+  if (Clang->getFrontendOpts().PrintSupportedCPUs)
+    return 1;
+
+  if (Clang->getFrontendOpts().PrintSupportedExtensions)
+    return 1;
+
+  if (Clang->getFrontendOpts().PrintEnabledExtensions)
+    return 1;
+
+  if (Clang->getHeaderSearchOpts().UseBuiltinIncludes &&
+      Clang->getHeaderSearchOpts().ResourceDir.empty())
+    Clang->getHeaderSearchOpts().ResourceDir =
+        GetResourcesPath(Argv0, MainAddr);
+
+  auto VFS = llvm::vfs::getRealFileSystem();
+  Clang->createVirtualFileSystem(std::move(VFS), DiagsBuffer);
+
+  Clang->createDiagnostics();
+
+  DiagsBuffer->FlushDiagnostics(Clang->getDiagnostics());
+  if (!Success) {
+    Clang->getDiagnosticClient().finish();
+    return 1;
+  }
+
+  {
+    bool TimePasses = Clang->getCodeGenOpts().TimePasses;
+    if (TimePasses)
+      Clang->createFrontendTimer();
+    Success = ExecuteCompilerInvocation(Clang.get());
+  }
+
+  if (Clang->getFrontendOpts().DisableFree) {
+    llvm::BuryPointer(std::move(Clang));
+    return !Success;
+  }
+
+  return !Success;
+}
+
+int CppInterpWrapper::CreatePCH(const std::string& rsp_file) {
+  bool ClangCLMode = false;
+  SmallVector<const char *, 256> Args;
+  Args.insert(Args.begin(), rsp_file.c_str());
+  llvm::BumpPtrAllocator A;
+  llvm::StringSaver Saver(A);
+  if (llvm::Error Err = clang::driver::expandResponseFiles(Args, ClangCLMode, A)) {
+    llvm::errs() << toString(std::move(Err)) << '\n';
+    return 1;
+  }
+
+  llvm::StringSet<> SavedStrings;
+  std::string Path;
+  const char *ProgName = "clang";
+
+  DiagnosticOptions DiagOpts;
+  TextDiagnosticPrinter *DiagClient
+    = new TextDiagnosticPrinter(llvm::errs(), DiagOpts);
+  DiagClient->setPrefix("clang");
+
+  IntrusiveRefCntPtr<DiagnosticIDs> DiagID = DiagnosticIDs::create();
+
+  DiagnosticsEngine Diags(DiagID, DiagOpts, DiagClient);
+  
+  auto VFS = llvm::vfs::getRealFileSystem();
+  ProcessWarningOptions(Diags, DiagOpts, *VFS);
+  clang::driver::Driver TheDriver(Path, llvm::sys::getDefaultTargetTriple(), Diags,
+                   "clang LLVM compiler", VFS);
+  auto TargetAndMode = clang::driver::ToolChain::getTargetAndModeFromProgramName(ProgName);
+  TheDriver.setTargetAndMode(TargetAndMode);
+
+  insertTargetAndModeArgs(TargetAndMode, Args, SavedStrings);
+
+  std::unique_ptr<clang::driver::Compilation> C(TheDriver.BuildCompilation(Args));
+  cc1_main(C->getJobs().getJobs()[0]->getArguments(), nullptr, nullptr);
+  
+  Diags.getClient()->finish();
+  
+  return 0;
+}
+
+static std::string gJITDLLTemplateRoot;
+static std::string gJITDebugOutputDir;
+
+void SetJITDLLTemplateRoot(const char* path) {
+  if (path)
+    gJITDLLTemplateRoot = path;
+}
+
+void CppInterpWrapper::SetJITDebugOutputDir(const char* path) {
+  if (path)
+    gJITDebugOutputDir = path;
+}
+
+std::unique_ptr<llvm::RuntimeDyld::MemoryManager> createJITPDBMemoryManager(const MemoryBuffer &InBuffer)
+{
+  static std::atomic<int> moduleCounter{0};
+  int currentModuleId = moduleCounter.fetch_add(1);
+  
+  llvm::SmallString<128> TempDir;
+  if (!gJITDebugOutputDir.empty()) {
+    TempDir = gJITDebugOutputDir;
+  } else {
+    llvm::sys::path::system_temp_directory(true, TempDir);
+    llvm::sys::path::append(TempDir, "llvm_jit_debug");
+  }
+  std::error_code EC = llvm::sys::fs::create_directories(TempDir);
+  if (EC) {
+    llvm::errs() << "Failed to create JIT temp dir: " << EC.message() << "\n";
+  }
+  
+  llvm::SmallString<256> pdbPath(TempDir);
+  llvm::sys::path::append(pdbPath, "jit_module_" + std::to_string(currentModuleId) + ".pdb");
+  
+  // Try to find DLL templates. 
+  // Priority: 1. SetJITDLLTemplateRoot, 2. Environment variable, 3. Default
+  std::string templateRoot;
+  if (!gJITDLLTemplateRoot.empty()) {
+    templateRoot = gJITDLLTemplateRoot;
+  } else if (const char* envPath = std::getenv("CPPINTEROP_JIT_DLL_TEMPLATE")) {
+    templateRoot = envPath;
+  } else {
+    // Default: try to find it in the same directory as the executable
+    llvm::SmallString<256> execPath;
+    if (llvm::sys::fs::getMainExecutable(nullptr, nullptr).empty()) {
+        templateRoot = "template";
+    } else {
+        execPath = llvm::sys::path::parent_path(llvm::sys::fs::getMainExecutable(nullptr, nullptr));
+        llvm::sys::path::append(execPath, "template");
+        templateRoot = std::string(execPath.str());
+    }
+  }
+
+  auto memMgr = std::make_unique<llvm::JITPDBMemoryManager>(
+    std::string(pdbPath),
+    templateRoot,
+    nullptr
+  );
+  
+  memMgr->setVerbose(false);
+  
+  return memMgr;
+}
+
+void CppInterpWrapper::EnableDebug(bool Enable) {
+#ifdef _WIN32
+  if (auto Interpreter = m_Interpreter) {
+    auto ES = Interpreter->getExecutionEngine();
+    
+    auto& ObjectLinkingLayer = ES->getObjLinkingLayer();
+    auto RTDyldObjectLinkingLayer = llvm::dyn_cast<llvm::orc::RTDyldObjectLinkingLayer>(&ObjectLinkingLayer);
+  
+    if (RTDyldObjectLinkingLayer) {
+      (RTDyldObjectLinkingLayer->*TPrivateAccessor<RTDyldObjectLinkingLayerGetMemoryManagerAccess>::MemberPtr) = 
+        &createJITPDBMemoryManager;
+    }
+  }
+#else
+  (void)Enable;
 #endif
 }
 
 #ifndef _WIN32
-pid_t GetExecutorPID() {
+pid_t CppInterpWrapper::GetExecutorPID() {
 #ifdef LLVM_BUILT_WITH_OOP_JIT
   auto& I = getInterp();
   return I.getOutOfProcessExecutorPID();
@@ -4313,5 +6820,11 @@ pid_t GetExecutorPID() {
 }
 
 #endif
+
+// ============================================================
+// Free wrapper functions for backward compatibility and Dispatch mechanism
+// These delegate to sActiveWrapper (the current active interpreter)
+// ============================================================
+
 
 } // namespace CppImpl
