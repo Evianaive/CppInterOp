@@ -46,11 +46,13 @@
 #include "clang/Sema/Sema.h"
 #include "clang/Sema/TemplateDeduction.h"
 #include "clang/Lex/HeaderSearch.h"
+#include "clang/Lex/PreprocessorOptions.h"
 
 #include "clang/Driver/Driver.h"
 #include "clang/Driver/Compilation.h"
 #include "clang/Driver/Job.h"
 #include "clang/CodeGen/ObjectFilePCHContainerWriter.h"
+#include "clang/Serialization/ASTReader.h"
 #include "clang/Serialization/ObjectFilePCHContainerReader.h"
 #include "clang/Serialization/PCHContainerOperations.h"
 #include "clang/FrontendTool/Utils.h"
@@ -79,6 +81,8 @@
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/ManagedStatic.h"
 #include "llvm/Support/Path.h"
+#include "llvm/Support/Process.h"
+#include "llvm/Support/TimeProfiler.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/TargetParser/Host.h"
 #include "llvm/TargetParser/Triple.h"
@@ -3583,8 +3587,41 @@ std::string ExtractArgument(const std::vector<const char*>& Args,
 } // namespace
 
 static std::string DetectResourceDirImpl(const char* ClangBinaryName);
+
+namespace {
+class ScopedExperimentTrace {
+  llvm::SmallString<128> OutputPath;
+
+public:
+  explicit ScopedExperimentTrace(llvm::StringRef Name) {
+    static const auto Directory =
+        llvm::sys::Process::GetEnv("CPPINTEROP_EXPERIMENT_TRACE_DIR");
+    if (!Directory || Directory->empty() || llvm::timeTraceProfilerEnabled())
+      return;
+    static std::atomic<unsigned> Sequence{0};
+    const auto FileName =
+        (llvm::Twine(Name) + "-" + llvm::Twine(++Sequence) + ".json").str();
+    OutputPath.assign(*Directory);
+    llvm::sys::path::append(OutputPath, FileName);
+    llvm::timeTraceProfilerInitialize(50, "CppInterOp");
+  }
+
+  bool isEnabled() const { return !OutputPath.empty(); }
+
+  ~ScopedExperimentTrace() {
+    if (!isEnabled())
+      return;
+    if (auto Error = llvm::timeTraceProfilerWrite(OutputPath, OutputPath))
+      llvm::logAllUnhandledErrors(std::move(Error), llvm::errs(), "CppInterOp trace: ");
+    llvm::timeTraceProfilerCleanup();
+  }
+};
+} // namespace
+
 bool CppInterpWrapper::CreateInterpreter(const char** Args /*=nullptr*/, int Argc /*=0*/,
                           const char** GpuArgs /*=nullptr*/, int GpuArgc /*=0*/) {
+  ScopedExperimentTrace Trace("create-interpreter");
+  llvm::TimeTraceScope Scope("Create interpreter");
   std::vector<std::string> ArgsVec;
   if (Args && Argc > 0) {
     for (int i = 0; i < Argc; ++i)
@@ -3672,6 +3709,12 @@ bool CppInterpWrapper::CreateInterpreter(const char** Args /*=nullptr*/, int Arg
   // FIXME: Remove this, one day.
   // This should happen AFTER plugins have been loaded!
   const CompilerInstance* Clang = I->getCI();
+#ifdef CPPINTEROP_USE_REPL
+  if (Trace.isEnabled())
+    llvm::errs() << "[UECling PCH] input="
+                 << Clang->getPreprocessorOpts().ImplicitPCHInclude
+                 << " ast_reader=" << bool(Clang->getASTReader()) << '\n';
+#endif
   if (!Clang->getFrontendOpts().LLVMArgs.empty()) {
     unsigned NumArgs = Clang->getFrontendOpts().LLVMArgs.size();
     auto Args = std::make_unique<const char*[]>(NumArgs + 2);
@@ -3862,7 +3905,23 @@ int DeclareImpl(compat::Interpreter& I, const char* code, bool silent) {
 }
 
 int CppInterpWrapper::Declare(const char* code, bool silent) {
-  return DeclareImpl(getInterp(*this), code, silent);
+  ScopedExperimentTrace Trace("declare");
+  auto& I = getInterp(*this);
+#ifdef CPPINTEROP_USE_REPL
+  auto Reader = Trace.isEnabled() ? I.getCI()->getASTReader() : nullptr;
+  if (Reader) {
+    llvm::errs() << "[UECling PCH] before Declare\n";
+    Reader->PrintStats();
+  }
+#endif
+  const int Result = DeclareImpl(I, code, silent);
+#ifdef CPPINTEROP_USE_REPL
+  if (Reader) {
+    llvm::errs() << "[UECling PCH] after Declare\n";
+    Reader->PrintStats();
+  }
+#endif
+  return Result;
 }
 
 int CppInterpWrapper::Process(const char* code) { return getInterp(*this).process(code); }
@@ -4905,6 +4964,8 @@ int cc1_main(ArrayRef<const char *> Argv, const char *Argv0, void *MainAddr) {
 }
 
 int CppInterpWrapper::CreatePCH(const std::string& rsp_file) {
+  ScopedExperimentTrace Trace("generate-pch");
+  llvm::TimeTraceScope Scope("Generate PCH");
   bool ClangCLMode = false;
   SmallVector<const char *, 256> Args;
   Args.insert(Args.begin(), rsp_file.c_str());
@@ -4938,11 +4999,15 @@ int CppInterpWrapper::CreatePCH(const std::string& rsp_file) {
   insertTargetAndModeArgs(TargetAndMode, Args, SavedStrings);
 
   std::unique_ptr<clang::driver::Compilation> C(TheDriver.BuildCompilation(Args));
-  cc1_main(C->getJobs().getJobs()[0]->getArguments(), nullptr, nullptr);
+  int Result = 1;
+  if (C && !C->containsError() && C->getJobs().size() == 1)
+    Result = cc1_main(C->getJobs().getJobs()[0]->getArguments(), nullptr, nullptr);
+  else
+    llvm::errs() << "Could not create one Clang frontend job for PCH generation\n";
   
   Diags.getClient()->finish();
   
-  return 0;
+  return Result;
 }
 
 static std::string gJITDLLTemplateRoot;
