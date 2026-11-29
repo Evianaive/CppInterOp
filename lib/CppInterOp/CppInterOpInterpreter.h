@@ -312,7 +312,7 @@ public:
   llvm::Error Undo(unsigned N = 1) { return compat::Undo(*inner, N); }
 
   void makeEngineOnce() const {
-    static bool make_engine_once = true;
+    static bool make_engine_once = false;
     if (make_engine_once) {
       if (auto Err = inner->ParseAndExecute(""))
         llvm::logAllUnhandledErrors(std::move(Err), llvm::errs(), "Error:");
