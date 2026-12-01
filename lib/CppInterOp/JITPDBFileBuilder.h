@@ -11,6 +11,7 @@
 #endif
 
 #pragma warning(push, 0)
+#include <llvm/ADT/ArrayRef.h>
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/DebugInfo/CodeView/GUID.h>
 #include <llvm/ExecutionEngine/RuntimeDyld.h>
@@ -19,6 +20,7 @@
 namespace llvm {
 namespace object {
 class COFFObjectFile;
+struct coff_section;
 }
 namespace pdb {
 class PDBFile;
@@ -32,15 +34,20 @@ class JITPDBFileBuilder {
 public:
   bool commit(StringRef PdbPath, codeview::GUID Guid,
               object::COFFObjectFile const &ObjFile,
-              StringRef PdbTplPath = StringRef());
+              StringRef PdbTplPath = StringRef(),
+              const RuntimeDyld::LoadedObjectInfo *LoadedObject = nullptr,
+              uint64_t ImageBase = 0,
+              ArrayRef<object::coff_section> ImageSections = {});
   void addNatvisFile(StringRef _filePath);
   void addNatvisBuffer(StringRef _filePath,
                        std::unique_ptr<MemoryBuffer> _fileData);
 
 private:
   bool EmitPDBImpl(StringRef PdbPath, codeview::GUID Guid,
-                   object::COFFObjectFile const &ObjFile, uint64_t ImageBase,
-                   StringRef PdbTplPath);
+                   object::COFFObjectFile const &ObjFile, StringRef PdbTplPath,
+                   const RuntimeDyld::LoadedObjectInfo *LoadedObject,
+                   uint64_t ImageBase,
+                   ArrayRef<object::coff_section> ImageSections);
 
 private:
   SmallVector<std::pair<std::string, std::unique_ptr<MemoryBuffer>>, 1>

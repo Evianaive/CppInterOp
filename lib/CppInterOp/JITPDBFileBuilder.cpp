@@ -51,6 +51,7 @@
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/Path.h>
 #include <llvm/Support/xxhash.h>
+#include <algorithm>
 #include <map>
 #include <windows.h>
 #include <llvm/ADT/StringExtras.h>
@@ -327,15 +328,95 @@ void or32(uint8_t *P, uint32_t V) {
   support::endian::write32le(P, support::endian::read32le(P) | V);
 }
 
-void applySecIdx(uint8_t *Off) {
-  // Absolute symbol doesn't have section index, but section index relocation
-  // against absolute symbol should be resolved to one plus the last output
-  // section index. This is required for compatibility with MSVC.
-  add16(Off, 1);
+struct PDBImageAddress {
+  uint32_t RVA;
+  uint16_t Segment;
+  uint32_t Offset;
+};
+
+class PDBImageLayout {
+public:
+  PDBImageLayout(const object::COFFObjectFile &ObjFile,
+                 const RuntimeDyld::LoadedObjectInfo *LoadedObject,
+                 uint64_t ImageBase, ArrayRef<object::coff_section> Sections)
+      : ImageBase(ImageBase), Sections(Sections) {
+    if (!LoadedObject)
+      return;
+    InputSectionAddresses.resize(ObjFile.getNumberOfSections() + 1);
+    for (const object::SectionRef &Section : ObjFile.sections())
+      InputSectionAddresses[ObjFile.getSectionID(Section)] =
+          LoadedObject->getSectionLoadAddress(Section);
+  }
+
+  bool isActive() const { return !InputSectionAddresses.empty(); }
+  uint64_t getImageBase() const { return ImageBase; }
+  ArrayRef<object::coff_section> getSections() const { return Sections; }
+
+  std::optional<PDBImageAddress> getSectionAddress(unsigned Section) const {
+    return getAddress(Section, 0);
+  }
+
+  std::optional<PDBImageAddress> getSymbolAddress(object::COFFSymbolRef Sym) const {
+    if (Sym.getSectionNumber() <= 0)
+      return std::nullopt;
+    return getAddress(Sym.getSectionNumber(), Sym.getValue());
+  }
+
+private:
+  std::optional<PDBImageAddress> getAddress(unsigned Section,
+                                             uint32_t InputOffset) const {
+    if (Section >= InputSectionAddresses.size())
+      return std::nullopt;
+    const uint64_t LoadAddress = InputSectionAddresses[Section];
+    if (!LoadAddress || LoadAddress < ImageBase ||
+        LoadAddress - ImageBase > UINT32_MAX - InputOffset)
+      return std::nullopt;
+
+    const uint32_t RVA = static_cast<uint32_t>(LoadAddress - ImageBase) + InputOffset;
+    std::optional<PDBImageAddress> Result;
+    for (size_t I = 0; I < Sections.size(); ++I) {
+      const object::coff_section &Header = Sections[I];
+      const uint32_t Start = Header.VirtualAddress;
+      const uint32_t Size = (std::max)(uint32_t(Header.VirtualSize),
+                                       uint32_t(Header.SizeOfRawData));
+      if (RVA >= Start && RVA - Start < Size) {
+        if (Result)
+          return std::nullopt;
+        Result = PDBImageAddress{RVA, static_cast<uint16_t>(I + 1), RVA - Start};
+      }
+    }
+    return Result;
+  }
+
+  uint64_t ImageBase;
+  ArrayRef<object::coff_section> Sections;
+  SmallVector<uint64_t, 16> InputSectionAddresses;
+};
+
+unsigned amd64RelocationSize(uint16_t Type) {
+  switch (Type) {
+  case IMAGE_REL_AMD64_ADDR64:
+    return 8;
+  case IMAGE_REL_AMD64_SECTION:
+    return 2;
+  case IMAGE_REL_AMD64_ADDR32:
+  case IMAGE_REL_AMD64_ADDR32NB:
+  case IMAGE_REL_AMD64_REL32:
+  case IMAGE_REL_AMD64_REL32_1:
+  case IMAGE_REL_AMD64_REL32_2:
+  case IMAGE_REL_AMD64_REL32_3:
+  case IMAGE_REL_AMD64_REL32_4:
+  case IMAGE_REL_AMD64_REL32_5:
+  case IMAGE_REL_AMD64_SECREL:
+    return 4;
+  default:
+    return 0;
+  }
 }
-void applySecRel(uint8_t *Off, uint64_t S) { add32(Off, S); }
-void applyRelX64(uint64_t ImageBase, uint8_t *Off, uint16_t Type, uint64_t S,
-                 uint64_t P) {
+
+void applyRelX64(uint64_t ImageBase, uint8_t *Off, uint16_t Type,
+                 PDBImageAddress Target, uint64_t P) {
+  uint64_t S = Target.RVA;
   switch (Type) {
   case IMAGE_REL_AMD64_ADDR32:
     add32(Off, S + ImageBase);
@@ -365,10 +446,10 @@ void applyRelX64(uint64_t ImageBase, uint8_t *Off, uint16_t Type, uint64_t S,
     add32(Off, S - P - 9);
     break;
   case IMAGE_REL_AMD64_SECTION:
-    applySecIdx(Off);
+    add16(Off, Target.Segment);
     break;
   case IMAGE_REL_AMD64_SECREL:
-    applySecRel(Off, S);
+    add32(Off, Target.Offset);
     break;
   default:
     printf("%s", ("unsupported relocation type 0x" + Twine::utohexstr(Type))
@@ -377,84 +458,79 @@ void applyRelX64(uint64_t ImageBase, uint8_t *Off, uint16_t Type, uint64_t S,
   }
 }
 
-void writeTo(object::COFFObjectFile const &ObjFile,
-             object::coff_section const &Header, uint8_t *Buf,
-             ArrayRef<object::COFFSymbolRef> RelocTargets) {
-  if (!Header.SizeOfRawData)
-    return;
-  // Copy section contents from source object file to output file.
-  ArrayRef<uint8_t> A;
-  if (auto Err = ObjFile.getSectionContents(&Header, A)) {
-    LLVM_JIT_PDB_LOG(Error, "Failed to get section contents");
-    return;
+// Relocate a private copy so its records outlive the object file.
+ArrayRef<uint8_t> relocateDebugChunk(object::COFFObjectFile const &ObjFile,
+                                    BumpPtrAllocator &Alloc,
+                                    const object::coff_section &Header,
+                                    ArrayRef<uint8_t> Contents,
+                                    const PDBImageLayout &Layout) {
+  uint8_t *Buffer = Alloc.Allocate<uint8_t>(Contents.size());
+  std::copy(Contents.begin(), Contents.end(), Buffer);
+  std::optional<PDBImageAddress> ChunkAddress;
+  if (Layout.isActive()) {
+    for (const object::SectionRef &Section : ObjFile.sections()) {
+      if (ObjFile.getCOFFSection(Section) == &Header) {
+        ChunkAddress = Layout.getSectionAddress(ObjFile.getSectionID(Section));
+        break;
+      }
+    }
   }
-  if (!A.empty())
-    memcpy(Buf /*+ OutputSectionOff*/, A.data(), A.size());
 
-  // Apply relocations.
-  size_t InputSize = Header.SizeOfRawData;
-  for (size_t I = 0, E = RelocTargets.size(); I < E; I++) {
-    const object::coff_relocation &Rel = ObjFile.getRelocations(&Header)[I];
-
-    // Check for an invalid relocation offset. This check isn't perfect, because
-    // we don't have the relocation size, which is only known after checking the
-    // machine and_ relocation type. As a result, a relocation may overwrite the
-    // beginning of the following input section.
-    if (Rel.VirtualAddress >= InputSize) {
-      printf("relocation points beyond the end of its parent section");
+  unsigned Unmapped = 0;
+  for (const object::coff_relocation &Rel : ObjFile.getRelocations(&Header)) {
+    const unsigned Width = amd64RelocationSize(Rel.Type);
+    if (!Width || Rel.VirtualAddress > Contents.size() ||
+        Width > Contents.size() - Rel.VirtualAddress) {
+      LLVM_JIT_PDB_LOG(Warning, "Invalid or unsupported CodeView relocation 0x%x",
+                       unsigned(Rel.Type));
       continue;
     }
 
-    uint8_t *Off = Buf + /*OutputSectionOff + */ Rel.VirtualAddress;
-
-    // Use the potentially remapped Symbol instead of the one that the
-    // relocation points to.
-    object::COFFSymbolRef Sym(RelocTargets[I]);
-
-    uint64_t S = Sym.getValue();
-
-    // Compute the RVA of the relocation for relative relocations.
-    uint64_t P = Rel.VirtualAddress;
-
-    applyRelX64(0, Off, Rel.Type, S, P);
-  }
-}
-
-void readRelocTargets(object::COFFObjectFile const &ObjFile,
-                      object::coff_section const &Header,
-                      std::vector<object::COFFSymbolRef> &RelocTargets) {
-  RelocTargets.reserve(Header.NumberOfRelocations);
-  auto Relocs(ObjFile.getRelocations(&Header));
-  for (const object::coff_relocation &Rel : Relocs) {
     auto SymOrErr = ObjFile.getSymbol(Rel.SymbolTableIndex);
     if (!SymOrErr) {
-      LLVM_JIT_PDB_LOG(Error, "Failed to get symbol for relocation");
+      LLVM_JIT_PDB_LOG(Error, "Failed to get symbol for relocation: %s",
+                       toString(SymOrErr.takeError()).c_str());
       continue;
     }
-    RelocTargets.push_back(*SymOrErr);
+    const object::COFFSymbolRef Sym = *SymOrErr;
+    uint8_t *Off = Buffer + Rel.VirtualAddress;
+    if (!Layout.isActive()) {
+      applyRelX64(0, Off, Rel.Type, {Sym.getValue(), 1, Sym.getValue()},
+                  Rel.VirtualAddress);
+      continue;
+    }
+
+    if (Sym.isAbsolute() && Rel.Type == IMAGE_REL_AMD64_SECTION) {
+      // COFF absolute symbols use one past the last output section index.
+      add16(Off, static_cast<uint16_t>(Layout.getSections().size() + 1));
+      continue;
+    }
+    auto Address = Layout.getSymbolAddress(Sym);
+    const bool Relative = Rel.Type >= IMAGE_REL_AMD64_REL32 &&
+                          Rel.Type <= IMAGE_REL_AMD64_REL32_5;
+    if (!Address || (Relative && !ChunkAddress)) {
+      // A discarded section has no location in this module. Do not associate
+      // its debug record with the first image section.
+      ++Unmapped;
+      continue;
+    }
+    uint64_t P = ChunkAddress ? uint64_t(ChunkAddress->RVA) + Rel.VirtualAddress : 0;
+    applyRelX64(Layout.getImageBase(), Off, Rel.Type, *Address, P);
   }
-}
-// Allocate memory for a .debug$S / .debug$F section and_ relocate it.
-ArrayRef<uint8_t> relocateDebugChunk(object::COFFObjectFile const &ObjFile,
-                                     BumpPtrAllocator &Alloc,
-                                     object::coff_section const &Header) {
-  uint8_t *Buffer = Alloc.Allocate<uint8_t>(Header.SizeOfRawData);
-  std::vector<object::COFFSymbolRef> relocs;
-  readRelocTargets(ObjFile, Header, relocs);
-  writeTo(ObjFile, Header, Buffer, relocs);
-  return ArrayRef<uint8_t>(Buffer, Header.SizeOfRawData);
+  if (Unmapped)
+    LLVM_JIT_PDB_LOG(Warning, "Skipped %u CodeView relocations without a loaded address", Unmapped);
+  return ArrayRef<uint8_t>(Buffer, Contents.size());
 }
 
 pdb::SectionContrib createSectionContrib(object::COFFObjectFile const &ObjFile,
                                          object::coff_section const *Header,
-                                         uint16_t SecIdx, uint32_t Modi) {
+                                         uint16_t Segment, uint32_t Offset,
+                                         uint32_t Size, uint32_t Modi) {
   pdb::SectionContrib SC;
   memset(&SC, 0, sizeof(SC));
-  SC.ISect = SecIdx;
-  auto secIt = ObjFile.section_begin();
-  std::advance(secIt, SecIdx);
-  SC.Off = Header->VirtualAddress;
-  SC.Size = Header->SizeOfRawData;
+  SC.ISect = Segment;
+  SC.Off = Offset;
+  SC.Size = Size;
   SC.Characteristics = Header->Characteristics;
   SC.Imod = Modi;
   ArrayRef<uint8_t> Contents;
@@ -481,8 +557,7 @@ ArrayRef<uint8_t> consumeDebugMagic(ArrayRef<uint8_t> Data, StringRef SecName) {
 }
 
 void InsertObjFileSectionHeaders(object::COFFObjectFile const &ObjFile,
-                                 std::vector<object::coff_section> &AllSections,
-                                 size_t &DebugSIndexSection) {
+                                 std::vector<object::coff_section> &AllSections) {
   size_t sectionIndex = 0;
   size_t startVirtualAddress = LLVM_JIT_TEXT_SECTION_VIRTUAL_ADDRESS;
   for (const object::SectionRef &Section : ObjFile.sections()) {
@@ -494,9 +569,9 @@ void InsertObjFileSectionHeaders(object::COFFObjectFile const &ObjFile,
     }
     StringRef SectionName = *NameOrErr;
     auto sec = ObjFile.getCOFFSection(Section);
-    if (".debug$S" == SectionName) {
-      DebugSIndexSection = AllSections.size();
-    } else if (".debug$T" == SectionName) {
+    if (".debug$S" == SectionName)
+      continue;
+    if (".debug$T" == SectionName) {
       ArrayRef<uint8_t> Contents;
       if (auto Err = ObjFile.getSectionContents(sec, Contents)) {
         LLVM_JIT_PDB_LOG(Error, "Failed to get .debug$T section contents");
@@ -902,8 +977,24 @@ void MergeDebugT(ArrayRef<uint8_t> Data, CVIndexMap *ObjectIndexMap,
   assert(MergeTypeRecordOK);
 }
 
-PublicSym32 createPublic(object::COFFObjectFile const &File,
-                         object::COFFSymbolRef Sym) {
+std::optional<PublicSym32> createPublic(object::COFFObjectFile const &File,
+                                       object::COFFSymbolRef Sym,
+                                       const PDBImageLayout &Layout) {
+  if (Sym.isAnyUndefined())
+    return std::nullopt;
+
+  uint32_t Offset = Sym.getValue();
+  uint16_t Segment = Sym.getSectionNumber();
+  if (Layout.isActive()) {
+    if (Sym.isSectionDefinition() || Sym.isFileRecord())
+      return std::nullopt;
+    auto Address = Layout.getSymbolAddress(Sym);
+    if (!Address)
+      return std::nullopt;
+    Offset = Address->Offset;
+    Segment = Address->Segment;
+  }
+
   PublicSym32 Pub(SymbolKind::S_PUB32);
   auto NameOrErr = File.getSymbolName(Sym);
   if (!NameOrErr) {
@@ -916,8 +1007,8 @@ PublicSym32 createPublic(object::COFFObjectFile const &File,
   if (Sym.isFunctionDefinition())
     Pub.Flags = PublicSymFlags::Function;
 
-  Pub.Offset = Sym.getValue();
-  Pub.Segment = Sym.getSectionNumber();
+  Pub.Offset = Offset;
+  Pub.Segment = Segment;
   return Pub;
 }
 
@@ -942,7 +1033,7 @@ object::coff_section const *getSection(object::COFFObjectFile const &This,
 
 void InsertObjFileSections(
     object::COFFObjectFile const &ObjFile, PDBFileBuilder &pdbBuilder,
-    std::vector<object::coff_section> &AllSections, size_t DebugSIndexSection,
+    const PDBImageLayout &Layout,
     DbiModuleDescriptorBuilder &modBuilder, BumpPtrAllocator &Allocator,
     DebugSubsectionArray &Subsections, DebugStringTableSubsectionRef &CVStrTab,
     DebugChecksumsSubsectionRef Checksums,
@@ -950,17 +1041,23 @@ void InsertObjFileSections(
     MergingTypeTableBuilder &TypeTable, CVIndexMap &TypeIndexMap,
     std::vector<DebugFrameDataSubsectionRef> &NewFpoFrames,
     std::vector<PublicSym32> &Publics) {
-  size_t sectionIdx = 0;
-
-  for (size_t i = 0; i < ObjFile.getNumberOfSymbols(); ++i) {
-    auto SymOrErr = ObjFile.getSymbol(i);
-    if (!SymOrErr) {
-      LLVM_JIT_PDB_LOG(Error, "Failed to get symbol at index %zu", i);
-      continue;
+  if (Layout.isActive()) {
+    // The symbol iterator skips auxiliary COFF table records.
+    for (const object::SymbolRef &Sym : ObjFile.symbols()) {
+      if (auto Pub = createPublic(ObjFile, ObjFile.getCOFFSymbol(Sym), Layout))
+        Publics.push_back(*Pub);
     }
-    object::COFFSymbolRef Sym = *SymOrErr;
-    if (!Sym.isAnyUndefined())
-      Publics.push_back(createPublic(ObjFile, Sym));
+  } else {
+    for (size_t I = 0; I < ObjFile.getNumberOfSymbols(); ++I) {
+      auto SymOrErr = ObjFile.getSymbol(I);
+      if (!SymOrErr) {
+        LLVM_JIT_PDB_LOG(Error, "Failed to get symbol at index %zu: %s", I,
+                         toString(SymOrErr.takeError()).c_str());
+        continue;
+      }
+      if (auto Pub = createPublic(ObjFile, *SymOrErr, Layout))
+        Publics.push_back(*Pub);
+    }
   }
 
   bool DebugInfoMissing = false;
@@ -985,7 +1082,9 @@ void InsertObjFileSections(
     }
     else {
       RelocatedDebugContents = consumeDebugMagic(
-          relocateDebugChunk(ObjFile, Allocator, *S), ".debug$S");
+          relocateDebugChunk(ObjFile, Allocator, *S, RelocatedDebugContents,
+                             Layout),
+          ".debug$S");
 
       BinaryStreamReader Reader(RelocatedDebugContents, llvm::endianness::little);
       if (auto Err = Reader.readArray(Subsections, RelocatedDebugContents.size())) {
@@ -1090,7 +1189,9 @@ void InsertObjFileSections(
                  "Function::setSubprogram calls.");
   }
 
-  if (S)
+  if (S) {
+    uint16_t SectionIdx = 0;
+    bool First = true;
     for (const object::SectionRef &Section : ObjFile.sections()) {
       auto SectionNameOrErr = Section.getName();
       if (!SectionNameOrErr) {
@@ -1101,13 +1202,27 @@ void InsertObjFileSections(
       auto SectionName = *SectionNameOrErr;
       if (".debug$S" == SectionName || ".debug$T" == SectionName)
         continue;
-      auto sec = ObjFile.getCOFFSection(Section);
+      const auto *Header = ObjFile.getCOFFSection(Section);
+      uint16_t Segment = ++SectionIdx;
+      uint32_t Offset = Header->VirtualAddress;
+      uint32_t Size = Header->SizeOfRawData;
+      if (Layout.isActive()) {
+        auto Address = Layout.getSectionAddress(ObjFile.getSectionID(Section));
+        if (!Address || !Section.getSize() || Section.getSize() > INT32_MAX)
+          continue;
+        Segment = Address->Segment;
+        Offset = Address->Offset;
+        Size = static_cast<uint32_t>(Section.getSize());
+      }
       pdb::SectionContrib SC = createSectionContrib(
-          ObjFile, sec, ++sectionIdx, modBuilder.getModuleIndex());
+          ObjFile, Header, Segment, Offset, Size, modBuilder.getModuleIndex());
       pdbBuilder.getDbiBuilder().addSectionContrib(SC);
-      if (sectionIdx == 1)
+      if (First) {
         modBuilder.setFirstSectionContrib(SC);
+        First = false;
+      }
     }
+  }
 }
 
 void addTypeInfo(pdb::TpiStreamBuilder &TpiBuilder, TypeCollection &TypeTable) {
@@ -1144,8 +1259,18 @@ translateStringTableIndex(uint32_t ObjIndex,
 
 namespace pdb {
 bool JITPDBFileBuilder::EmitPDBImpl(StringRef PdbPath, codeview::GUID PdbGuid,
-                                    object::COFFObjectFile const &ObjFile,
-                                    uint64_t ImageBase, StringRef PdbTplPath) {
+                                   object::COFFObjectFile const &ObjFile,
+                                   StringRef PdbTplPath,
+                                   const RuntimeDyld::LoadedObjectInfo *LoadedObject,
+                                   uint64_t ImageBase,
+                                   ArrayRef<object::coff_section> ImageSections) {
+  if (LoadedObject && (!ImageBase || ImageSections.empty() ||
+                       ImageSections.size() >= UINT16_MAX ||
+                       ObjFile.getMachine() != IMAGE_FILE_MACHINE_AMD64)) {
+    LLVM_JIT_PDB_LOG(Error, "Invalid AMD64 image layout for the loaded object");
+    return false;
+  }
+  const PDBImageLayout Layout(ObjFile, LoadedObject, ImageBase, ImageSections);
   std::string PdbPathStr(PdbPath);
   std::unique_ptr<IPDBSession> Session;
   PDBFile *FileP = nullptr;
@@ -1225,8 +1350,10 @@ bool JITPDBFileBuilder::EmitPDBImpl(StringRef PdbPath, codeview::GUID PdbGuid,
 #define PATCH_OBJ
 
 #ifdef PATCH_OBJ
-    size_t DebugSIndexSection = 0;
-    InsertObjFileSectionHeaders(ObjFile, AllSections, DebugSIndexSection);
+    if (Layout.isActive())
+      AllSections.assign(ImageSections.begin(), ImageSections.end());
+    else
+      InsertObjFileSectionHeaders(ObjFile, AllSections);
 #endif
 
 #ifdef PATCH_OBJ
@@ -1247,7 +1374,7 @@ bool JITPDBFileBuilder::EmitPDBImpl(StringRef PdbPath, codeview::GUID PdbGuid,
     MergingTypeTableBuilder IDTable(Allocator);
     CVIndexMap TypeIndexMap;
     std::vector<PublicSym32> Publics;
-    InsertObjFileSections(ObjFile, pdbBuilder, AllSections, DebugSIndexSection,
+    InsertObjFileSections(ObjFile, pdbBuilder, Layout,
                           modBuilder, Allocator, Subsections, CVStrTab,
                           Checksums, StringsAndChecksum, IDTable, TypeTable,
                           TypeIndexMap, NewFpoFrames, Publics);
@@ -1392,10 +1519,13 @@ bool JITPDBFileBuilder::EmitPDBImpl(StringRef PdbPath, codeview::GUID PdbGuid,
   return true;
 }
 bool JITPDBFileBuilder::commit(StringRef PdbPath, codeview::GUID Guid,
-                               object::COFFObjectFile const &ObjFile,
-                               llvm::StringRef PdbTplPath) {
-  return EmitPDBImpl(PdbPath, Guid, ObjFile, uint64_t(GetModuleHandle(NULL)),
-                     PdbTplPath);
+                              object::COFFObjectFile const &ObjFile,
+                              StringRef PdbTplPath,
+                              const RuntimeDyld::LoadedObjectInfo *LoadedObject,
+                              uint64_t ImageBase,
+                              ArrayRef<object::coff_section> ImageSections) {
+  return EmitPDBImpl(PdbPath, Guid, ObjFile, PdbTplPath, LoadedObject,
+                     ImageBase, ImageSections);
 }
 
 void JITPDBFileBuilder::addNatvisFile(StringRef _filePath) {

@@ -11,12 +11,25 @@
 #include <llvm/ExecutionEngine/RTDyldMemoryManager.h>
 #pragma warning(pop)
 #include <llvm/ExecutionEngine/JITEventListener.h>
+#include <memory>
+#include <mutex>
 #include <vector>
 #include "JITPDBFileBuilder.h"
 
 namespace llvm {
 class JITPDBMemoryManager : public RTDyldMemoryManager {
 public:
+  class DeferredPDBLoads {
+  public:
+    void emit(const object::ObjectFile &Obj,
+              const RuntimeDyld::LoadedObjectInfo &Loaded);
+
+  private:
+    friend class JITPDBMemoryManager;
+    std::mutex Mutex;
+    DenseMap<const object::ObjectFile *, JITPDBMemoryManager *> Pending;
+  };
+
   enum class Status {
     Allocating,
     ObjectFileEmitted,
@@ -30,7 +43,8 @@ public:
 
   JITPDBMemoryManager(StringRef PdbOutputPath, StringRef DllTemplatePath = StringRef(),
                       std::function<void(void *)> NotifyModuleEmittedCB =
-                          std::function<void(void *)>());
+                          std::function<void(void *)>(),
+                      std::shared_ptr<DeferredPDBLoads> DeferredLoads = nullptr);
   ~JITPDBMemoryManager();
 
   static std::string selectDllTemplate(size_t RequiredSize, StringRef BaseTemplatePath);
@@ -102,6 +116,8 @@ private:
   void reloadDll();
   void unloadDll();
   bool initDll(uintptr_t RequiredCode, uintptr_t RequiredROData, uintptr_t RequiredRWData);
+  void emitLoadedPDB(const object::COFFObjectFile &Obj,
+                     const RuntimeDyld::LoadedObjectInfo &Loaded);
 
 private:
   struct Section {
@@ -134,6 +150,8 @@ private:
   std::string PdbTplPath;
   std::string DllTplPath;
   std::function<void(void*)> NotifyModuleEmitted;
+  std::shared_ptr<DeferredPDBLoads> DeferredLoads;
+  const object::ObjectFile *PendingObject = nullptr;
   Status StatusValue = Status::Allocating;
   bool Verbose = false;
   bool PDBDontEmit = false;

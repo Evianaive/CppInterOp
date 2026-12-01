@@ -5023,7 +5023,8 @@ void CppInterpWrapper::SetJITDebugOutputDir(const char* path) {
     gJITDebugOutputDir = path;
 }
 
-std::unique_ptr<llvm::RuntimeDyld::MemoryManager> createJITPDBMemoryManager(const MemoryBuffer &InBuffer)
+static std::unique_ptr<llvm::RuntimeDyld::MemoryManager> createJITPDBMemoryManager(
+    const std::shared_ptr<llvm::JITPDBMemoryManager::DeferredPDBLoads> &DeferredLoads)
 {
   static std::atomic<int> moduleCounter{0};
   int currentModuleId = moduleCounter.fetch_add(1);
@@ -5065,7 +5066,8 @@ std::unique_ptr<llvm::RuntimeDyld::MemoryManager> createJITPDBMemoryManager(cons
   auto memMgr = std::make_unique<llvm::JITPDBMemoryManager>(
     std::string(pdbPath),
     templateRoot,
-    nullptr
+    nullptr,
+    DeferredLoads
   );
   
   memMgr->setVerbose(false);
@@ -5082,8 +5084,18 @@ void CppInterpWrapper::EnableDebug(bool Enable) {
     auto RTDyldObjectLinkingLayer = llvm::dyn_cast<llvm::orc::RTDyldObjectLinkingLayer>(&ObjectLinkingLayer);
   
     if (RTDyldObjectLinkingLayer) {
+      auto DeferredLoads =
+          std::make_shared<llvm::JITPDBMemoryManager::DeferredPDBLoads>();
       (RTDyldObjectLinkingLayer->*TPrivateAccessor<RTDyldObjectLinkingLayerGetMemoryManagerAccess>::MemberPtr) = 
-        &createJITPDBMemoryManager;
+          [DeferredLoads](const MemoryBuffer &) {
+            return createJITPDBMemoryManager(DeferredLoads);
+          };
+      RTDyldObjectLinkingLayer->setNotifyLoaded(
+          [DeferredLoads](llvm::orc::MaterializationResponsibility &,
+                          const llvm::object::ObjectFile &Obj,
+                          const llvm::RuntimeDyld::LoadedObjectInfo &Loaded) {
+            DeferredLoads->emit(Obj, Loaded);
+          });
     }
   }
 #else

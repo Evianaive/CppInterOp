@@ -130,9 +130,11 @@ std::string guidToStr(codeview::GUID const &guid) {
 } // namespace
 JITPDBMemoryManager::JITPDBMemoryManager(
     StringRef PdbOutputPath, StringRef PdbTemplatePath,
-    std::function<void(void *)> NotifyModuleEmittedCB)
-    : PdbPath(PdbOutputPath), NotifyModuleEmitted(NotifyModuleEmittedCB),
-      PdbTplPath(PdbTemplatePath) {
+    std::function<void(void *)> NotifyModuleEmittedCB,
+    std::shared_ptr<DeferredPDBLoads> DeferredLoads)
+    : PdbPath(PdbOutputPath), PdbTplPath(PdbTemplatePath),
+      NotifyModuleEmitted(std::move(NotifyModuleEmittedCB)),
+      DeferredLoads(std::move(DeferredLoads)) {
   // auto& NextGUID = getNextBuildGuid();
 #define PDB_GUID_TEST 0
 #if PDB_GUID_TEST
@@ -161,6 +163,11 @@ JITPDBMemoryManager::JITPDBMemoryManager(
 }
 
 JITPDBMemoryManager::~JITPDBMemoryManager() {
+  if (DeferredLoads) {
+    std::lock_guard<std::mutex> Lock(DeferredLoads->Mutex);
+    if (PendingObject)
+      DeferredLoads->Pending.erase(PendingObject);
+  }
   if (IsInitialized)
     unloadDll();
   // --destroyDll();-- => don't destroy dll for profiling purpose
@@ -675,9 +682,8 @@ void JITPDBMemoryManager::reloadDll() {
         0);
   fwrite(&writeHack, 1, 1, dllFD);
 
-  ULONG_PTR imageBase =
-      (ULONG_PTR)DllBaseAddress -
-      DllHackInfoData.SectionInfos[DllHackInfo::TEXT].VirtualAddress;
+  // Allocation recorded these offsets relative to the image base.
+  ULONG_PTR imageBase = (ULONG_PTR)DllBaseAddress;
   UNWIND_INFO *unwindInfos =
       (UNWIND_INFO *)((uint8_t *)imageBase + UWDataOffset);
   RUNTIME_FUNCTION *functions =
@@ -953,6 +959,12 @@ void JITPDBMemoryManager::notifyObjectLoaded(RuntimeDyld& RTDyld,
     StatusValue = Status::ObjectFileEmitted;
     if (Obj.isCOFF()) {
       if (!PDBDontEmit) {
+        if (DeferredLoads) {
+          std::lock_guard<std::mutex> Lock(DeferredLoads->Mutex);
+          DeferredLoads->Pending[&Obj] = this;
+          PendingObject = &Obj;
+          return;
+        }
         bool result = PDBBuilder.commit(
             getPdbPath(), Guid,
             static_cast<object::COFFObjectFile const &>(Obj), PdbTplPath);
@@ -968,6 +980,45 @@ void JITPDBMemoryManager::notifyObjectLoaded(RuntimeDyld& RTDyld,
           "Emitted object file is not a pure COFF/CodeView file, no PDB can be "
           "emitted.");
     }
+  }
+}
+
+void JITPDBMemoryManager::DeferredPDBLoads::emit(
+    const object::ObjectFile &Obj, const RuntimeDyld::LoadedObjectInfo &Loaded) {
+  JITPDBMemoryManager *Manager;
+  {
+    std::lock_guard<std::mutex> Lock(Mutex);
+    auto I = Pending.find(&Obj);
+    if (I == Pending.end())
+      return;
+    Manager = I->second;
+    Manager->PendingObject = nullptr;
+    Pending.erase(I);
+  }
+  // The object linking layer owns the memory manager until emission completes.
+  Manager->emitLoadedPDB(static_cast<const object::COFFObjectFile &>(Obj), Loaded);
+}
+
+void JITPDBMemoryManager::emitLoadedPDB(
+    const object::COFFObjectFile &Obj, const RuntimeDyld::LoadedObjectInfo &Loaded) {
+  auto Contents = StringRef(reinterpret_cast<const char *>(GeneratedDllBytes.data()),
+                            GeneratedDllBytes.size());
+  auto Image = object::COFFObjectFile::create(MemoryBufferRef(Contents, DllPath));
+  if (!Image) {
+    auto Message = toString(Image.takeError());
+    StatusValue = Status::FailedToWritePDB;
+    LLVM_JIT_PDB_LOG(Error, "Failed to read JIT image section headers: %s",
+                     Message.c_str());
+    return;
+  }
+  SmallVector<object::coff_section, 4> SectionHeaders;
+  for (const auto &Section : (*Image)->sections())
+    SectionHeaders.push_back(*(*Image)->getCOFFSection(Section));
+
+  if (!PDBBuilder.commit(getPdbPath(), Guid, Obj, PdbTplPath, &Loaded,
+                         reinterpret_cast<uintptr_t>(DllBaseAddress), SectionHeaders)) {
+    StatusValue = Status::FailedToWritePDB;
+    LLVM_JIT_PDB_LOG(Error, "Failed to write PDB on disk");
   }
 }
 
