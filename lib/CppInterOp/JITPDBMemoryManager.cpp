@@ -689,63 +689,71 @@ void JITPDBMemoryManager::reloadDll() {
   RUNTIME_FUNCTION *functions =
       (RUNTIME_FUNCTION *)((uint8_t *)imageBase + RFDataOffset);
 
-  size_t supposedCount = RFDataSize / sizeof(RUNTIME_FUNCTION);
-  size_t realCount = 0;
-
-  // try to figure out how many RUNTIME_FUNCTION really are inside the pdata
-  // section (we check function bounds for weird values)
-  for (auto i = 0; i < supposedCount; ++i) {
-    int funcSize =
-        int(functions[i].EndAddress) - int(functions[i].BeginAddress);
-    if (funcSize < 0 || funcSize >= 65536) {
-      supposedCount = i;
-      break;
-    }
-  }
-
   // copy old unwind infos from .dll .pdata section (this allows us to see where
   // unwind infos start)
   fseek(dllFD, DllHackInfoData.SectionInfos[DllHackInfo::PDATA].FilePos, 0);
-  RUNTIME_FUNCTION oldTableFirstFunc;
-  fread(&oldTableFirstFunc, sizeof(RUNTIME_FUNCTION), 1, dllFD);
+  RUNTIME_FUNCTION oldTableFirstFunc{};
+  const bool readTemplateEntry =
+      fread(&oldTableFirstFunc, sizeof(RUNTIME_FUNCTION), 1, dllFD) == 1;
+  const auto &rdata = DllHackInfoData.SectionInfos[DllHackInfo::RDATA];
+  const auto &pdata = DllHackInfoData.SectionInfos[DllHackInfo::PDATA];
+  const uint32_t textRVA = DllHackInfoData.SectionInfos[DllHackInfo::TEXT].VirtualAddress;
+  const uint32_t unwindFileOffset = oldTableFirstFunc.UnwindData - rdata.VirtualAddress;
+  std::vector<RUNTIME_FUNCTION> runtimeFunctions;
 
-  DWORD offsetOtUnwindInfosInRData =
-      oldTableFirstFunc.UnwindData -
-      DllHackInfoData.SectionInfos[DllHackInfo::RDATA].VirtualAddress;
-
-  // go to unwind data pos in file and write the new unwind data here
-  // first zero memory
-  fseek(dllFD,
-        DllHackInfoData.SectionInfos[DllHackInfo::RDATA].FilePos +
-            offsetOtUnwindInfosInRData,
-        0);
-  fwrite(unwindInfos, UWDataSize, 1, dllFD);
-
-  RUNTIME_FUNCTION *functionsp = functions;
-  for (realCount = 0; realCount < supposedCount; ++realCount) {
-    RUNTIME_FUNCTION &func = *functionsp++;
-    if (func.BeginAddress == 0xCCCCCCCC) // out of bound
-      break;
-    func.BeginAddress +=
-        DllHackInfoData.SectionInfos[DllHackInfo::TEXT].VirtualAddress;
-    func.EndAddress +=
-        DllHackInfoData.SectionInfos[DllHackInfo::TEXT].VirtualAddress;
-    func.UnwindInfoAddress +=
-        DWORD(DllHackInfoData.SectionInfos[DllHackInfo::TEXT].VirtualAddress -
-              UWDataOffset + oldTableFirstFunc.UnwindData);
+  // RuntimeDyld's Win64 ADDR32NB fields are relative to the start of its
+  // allocation. Translate function ranges to image RVAs and the unwind RVA
+  // to the copy of .xdata in the backing DLL.
+  if (readTemplateEntry && UWDataSize && UWDataOffset >= textRVA &&
+      oldTableFirstFunc.UnwindData >= static_cast<uint32_t>(rdata.VirtualAddress) &&
+      unwindFileOffset <= static_cast<uint32_t>(rdata.Size) &&
+      UWDataSize <= static_cast<uint32_t>(rdata.Size) - unwindFileOffset) {
+    const uint64_t firstJITUnwindRVA = UWDataOffset - textRVA;
+    for (size_t I = 0; I < RFDataSize / sizeof(RUNTIME_FUNCTION); ++I) {
+      RUNTIME_FUNCTION Entry = functions[I];
+      if (Entry.BeginAddress >= Entry.EndAddress || Entry.EndAddress > codeUsed ||
+          Entry.UnwindInfoAddress < firstJITUnwindRVA ||
+          Entry.UnwindInfoAddress - firstJITUnwindRVA >= UWDataSize)
+        continue;
+      Entry.BeginAddress += textRVA;
+      Entry.EndAddress += textRVA;
+      Entry.UnwindInfoAddress = static_cast<DWORD>(
+          oldTableFirstFunc.UnwindData + Entry.UnwindInfoAddress - firstJITUnwindRVA);
+      runtimeFunctions.push_back(Entry);
+    }
+    fseek(dllFD, rdata.FilePos + unwindFileOffset, SEEK_SET);
+    fwrite(unwindInfos, 1, UWDataSize, dllFD);
   }
 
-  size_t maxCount = (DllHackInfoData.SectionInfos[DllHackInfo::PDATA].Size /
-                     sizeof(RUNTIME_FUNCTION));
-  if (realCount > maxCount) {
+  std::sort(runtimeFunctions.begin(), runtimeFunctions.end(),
+            [](const RUNTIME_FUNCTION &A, const RUNTIME_FUNCTION &B) {
+              return A.BeginAddress < B.BeginAddress;
+            });
+  const size_t maxCount = pdata.Size / sizeof(RUNTIME_FUNCTION);
+  if (runtimeFunctions.size() > maxCount) {
     LLVM_JIT_PDB_LOG(
         Warning, ".pdata section is not big enough to store every unwind data");
+    runtimeFunctions.resize(maxCount);
   }
-#undef min
-  realCount = std::min(maxCount, realCount);
 
-  fseek(dllFD, DllHackInfoData.SectionInfos[DllHackInfo::PDATA].FilePos, 0);
-  fwrite(functions, sizeof(RUNTIME_FUNCTION) * realCount, 1, dllFD);
+  if (!runtimeFunctions.empty()) {
+    fseek(dllFD, pdata.FilePos, SEEK_SET);
+    fwrite(runtimeFunctions.data(), sizeof(RUNTIME_FUNCTION),
+           runtimeFunctions.size(), dllFD);
+  }
+
+  // The loader binary-searches this directory. Exclude the unused template
+  // records rather than leaving them visible after the real function ranges.
+  IMAGE_DATA_DIRECTORY exceptionDirectory{};
+  if (!runtimeFunctions.empty()) {
+    exceptionDirectory.VirtualAddress = pdata.VirtualAddress;
+    exceptionDirectory.Size = static_cast<DWORD>(runtimeFunctions.size() * sizeof(RUNTIME_FUNCTION));
+  }
+  const long directoryOffset = peHeaderOffset + sizeof(DWORD) + sizeof(IMAGE_FILE_HEADER) +
+      offsetof(IMAGE_OPTIONAL_HEADER64, DataDirectory) +
+      IMAGE_DIRECTORY_ENTRY_EXCEPTION * sizeof(IMAGE_DATA_DIRECTORY);
+  fseek(dllFD, directoryOffset, SEEK_SET);
+  fwrite(&exceptionDirectory, sizeof(exceptionDirectory), 1, dllFD);
 
   // 移除 COMDAT 标记：修复 PE 头中的段特征
   // 这解决了静态变量地址重定向问题
@@ -822,11 +830,10 @@ void JITPDBMemoryManager::reloadDll() {
   }
 
   imageBase = (ULONG_PTR)DllBaseAddress;
-  auto rtlCheck = RtlLookupFunctionEntry(
-      uint64_t(reinterpret_cast<uint8_t *>(DllBaseAddress) +
-               DllHackInfoData.SectionInfos[DllHackInfo::TEXT].VirtualAddress),
-      &imageBase, NULL);
-  if (!rtlCheck) {
+  if (!runtimeFunctions.empty() &&
+      !RtlLookupFunctionEntry(uint64_t(reinterpret_cast<uint8_t *>(DllBaseAddress) +
+                                       runtimeFunctions.front().BeginAddress),
+                              &imageBase, NULL)) {
     LLVM_JIT_PDB_LOG(
         Error, "Rtl Lookup failed, unwind infos was not exported correctly");
   }
